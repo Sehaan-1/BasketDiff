@@ -1,0 +1,250 @@
+"""SCD2 shrinkflation analysis and constraint-aware substitute ranking."""
+
+from collections.abc import Iterable
+from decimal import Decimal
+from typing import Any, cast
+
+from psycopg import Connection
+from psycopg.pq import TransactionStatus
+
+from basketdiff.db.analytics_models import ShrinkflationEvent, SubstituteCandidate
+from basketdiff.schemas.models import Unit
+
+
+def effective_unit_price_increase_percent(
+    previous_price: Decimal,
+    previous_quantity: Decimal,
+    current_price: Decimal,
+    current_quantity: Decimal,
+) -> Decimal:
+    """Calculate the exact Decimal unit-price delta for one valid shrink transition."""
+    if previous_price <= 0 or previous_quantity <= 0 or current_quantity <= 0:
+        raise ValueError("prices and quantities must be positive for shrinkflation math")
+    if current_quantity >= previous_quantity:
+        raise ValueError("current quantity must be smaller than previous quantity")
+    if current_price < previous_price:
+        raise ValueError("current price must be flat or higher for shrinkflation math")
+    return (
+        (current_price * previous_quantity) / (previous_price * current_quantity) - Decimal("1")
+    ) * Decimal("100")
+
+
+def find_shrinkflation(
+    connection: Connection[tuple[Any, ...]],
+    *,
+    store: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> tuple[ShrinkflationEvent, ...]:
+    """Return same-SKU SCD2 transitions with smaller packs and non-decreasing prices."""
+    _require_idle(connection)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+        raise ValueError("limit must be between 1 and 500")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("offset must be a non-negative integer")
+    if store is not None and (not isinstance(store, str) or not store.strip()):
+        raise ValueError("store must be a non-empty string when provided")
+    rows = connection.execute(
+        """
+        WITH ordered_versions AS (
+            SELECT offer.*,
+                   lag(base_qty) OVER history AS previous_quantity,
+                   lag(base_unit) OVER history AS previous_unit,
+                   lag(price) OVER history AS previous_price
+            FROM store_offers_scd2 AS offer
+            WHERE (%s::text IS NULL OR offer.store = %s)
+            WINDOW history AS (
+                PARTITION BY store, sku ORDER BY valid_from, offer_version_id
+            )
+        )
+        SELECT store, sku, product_id, previous_quantity, base_qty, base_unit,
+               previous_price, price, valid_from
+        FROM ordered_versions
+        WHERE previous_quantity IS NOT NULL
+          AND base_qty IS NOT NULL
+          AND previous_quantity > base_qty
+          AND previous_unit = base_unit
+          AND previous_price > 0
+          AND price >= previous_price
+        ORDER BY store, sku, valid_from, offer_version_id
+        LIMIT %s OFFSET %s
+        """,
+        (store, store, limit, offset),
+    ).fetchall()
+    events: list[ShrinkflationEvent] = []
+    for row in rows:
+        increase = effective_unit_price_increase_percent(row[6], row[3], row[7], row[4])
+        events.append(
+            ShrinkflationEvent(
+                store=row[0],
+                sku=row[1],
+                product_id=row[2],
+                previous_quantity=row[3],
+                current_quantity=row[4],
+                unit=cast(Unit, row[5]),
+                previous_price=row[6],
+                current_price=row[7],
+                effective_unit_price_increase_pct=increase,
+                changed_at=row[8],
+            )
+        )
+    return tuple(events)
+
+
+def rank_substitutes(
+    connection: Connection[tuple[Any, ...]],
+    store: str,
+    sku: str,
+    *,
+    excluded_allergens: Iterable[str] = (),
+    excluded_dietary_tags: Iterable[str] = (),
+    limit: int = 100,
+    offset: int = 0,
+) -> tuple[SubstituteCandidate, ...]:
+    """Rank current in-stock same-category offers, applying fail-closed tag exclusions.
+
+    Both exclusion arguments are deny-lists. When a list is non-empty, only candidates with
+    complete metadata for that dimension and no matching tag can be returned. Results are
+    ordered by unit price, product ID, then SKU, and paginated with a maximum page size of 500.
+    """
+    _require_idle(connection)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+        raise ValueError("limit must be between 1 and 500")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("offset must be a non-negative integer")
+    store = _required_identifier(store, "store")
+    sku = _required_identifier(sku, "sku")
+    allergens = _normalized_exclusions(excluded_allergens, "excluded_allergens")
+    dietary_tags = _normalized_exclusions(excluded_dietary_tags, "excluded_dietary_tags")
+    target = connection.execute(
+        """
+        SELECT offer.in_stock, offer.product_id, product.category, offer.base_unit
+        FROM store_offers_scd2 AS offer
+        LEFT JOIN canonical_products AS product ON product.product_id = offer.product_id
+        WHERE offer.store = %s AND offer.sku = %s AND offer.is_current
+        """,
+        (store, sku),
+    ).fetchone()
+    if target is None:
+        raise ValueError(f"current source offer does not exist: {store}/{sku}")
+    in_stock, product_id, category, base_unit = target
+    if in_stock:
+        raise ValueError(f"source offer is not OUT_OF_STOCK: {store}/{sku}")
+    if product_id is None or category is None or base_unit is None:
+        return ()
+
+    rows = connection.execute(
+        """
+        WITH candidates AS (
+            SELECT DISTINCT ON (product.product_id)
+                   offer.store, offer.sku, product.product_id, product.name, product.category,
+                   offer.price, offer.base_qty, offer.base_unit,
+                   offer.price * 100 / offer.base_qty AS unit_price,
+                   product.allergens, product.dietary_tags
+            FROM store_offers_scd2 AS offer
+            JOIN canonical_products AS product ON product.product_id = offer.product_id
+            WHERE offer.store = %s AND offer.is_current AND offer.in_stock
+              AND product.product_id <> %s
+              AND product.category IS NOT NULL
+              AND lower(btrim(product.category)) = lower(btrim(%s))
+              AND offer.base_qty IS NOT NULL AND offer.base_qty > 0
+              AND offer.base_unit = %s
+              AND (
+                  cardinality(%s::text[]) = 0
+                  OR (
+                      product.allergens_complete
+                      AND NOT EXISTS (
+                          SELECT 1 FROM jsonb_array_elements_text(product.allergens) tag(value)
+                          WHERE lower(regexp_replace(btrim(tag.value), '^[a-z]{2}:', '', 'i'))
+                                = ANY (%s::text[])
+                      )
+                  )
+              )
+              AND (
+                  cardinality(%s::text[]) = 0
+                  OR (
+                      product.dietary_tags_complete
+                      AND NOT EXISTS (
+                          SELECT 1 FROM jsonb_array_elements_text(product.dietary_tags) tag(value)
+                          WHERE lower(regexp_replace(btrim(tag.value), '^[a-z]{2}:', '', 'i'))
+                                = ANY (%s::text[])
+                      )
+                  )
+              )
+            ORDER BY product.product_id,
+                     offer.price * 100 / offer.base_qty,
+                     offer.sku
+        )
+        SELECT store, sku, product_id, name, category, price, base_qty, base_unit,
+               unit_price, allergens, dietary_tags
+        FROM candidates
+        ORDER BY unit_price, product_id, sku
+        LIMIT %s OFFSET %s
+        """,
+        (
+            store,
+            product_id,
+            category,
+            base_unit,
+            list(allergens),
+            list(allergens),
+            list(dietary_tags),
+            list(dietary_tags),
+            limit,
+            offset,
+        ),
+    ).fetchall()
+    return tuple(
+        SubstituteCandidate(
+            rank=offset + index,
+            store=row[0],
+            sku=row[1],
+            product_id=row[2],
+            product_name=row[3],
+            category=row[4],
+            price=row[5],
+            quantity=row[6],
+            unit=cast(Unit, row[7]),
+            price_per_100_base=row[8],
+            allergens=_tag_set(row[9]),
+            dietary_tags=_tag_set(row[10]),
+        )
+        for index, row in enumerate(rows, start=1)
+    )
+
+
+def _require_idle(connection: Connection[tuple[Any, ...]]) -> None:
+    if connection.info.transaction_status is not TransactionStatus.IDLE:
+        raise RuntimeError("analytics queries require an idle connection")
+
+
+def _required_identifier(value: str, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty string")
+    return value.strip()
+
+
+def _normalized_exclusions(values: Iterable[str], field: str) -> tuple[str, ...]:
+    if isinstance(values, str):
+        raise ValueError(f"{field} must be an iterable of complete tag strings, not one string")
+    try:
+        iterator = iter(values)
+    except TypeError as error:
+        raise ValueError(f"{field} must be an iterable of tag strings") from error
+    normalized: set[str] = set()
+    for value in iterator:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field} values must be non-empty strings")
+        tag = value.strip().casefold()
+        if len(tag) >= 3 and tag[2] == ":" and tag[:2].isascii() and tag[:2].isalpha():
+            tag = tag[3:]
+        if not tag:
+            raise ValueError(f"{field} values must not be empty after locale-prefix removal")
+        normalized.add(tag)
+    return tuple(sorted(normalized))
+
+
+def _tag_set(value: Any) -> frozenset[str]:
+    if not isinstance(value, list):
+        return frozenset()
+    return frozenset(tag for tag in value if isinstance(tag, str) and tag.strip())

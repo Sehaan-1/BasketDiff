@@ -1,0 +1,6 @@
+sku,title,price,quantity_text,gtin,stock
+sku-1,Milk,40.00,500 g,4006381333931,in_stock
+sku-2,Missing price,,250 g,,in_stock
+sku-3,Invalid price,not-a-price,1 kg,,in_stock
+sku-4,Invalid GTIN,10.00,100 g,4006381333932,in_stock
+sku-5,Broken ÿ title,20.00,1 kg,,in_stock

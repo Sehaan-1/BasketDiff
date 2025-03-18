@@ -1,0 +1,13 @@
+# Python environments and generated files
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+
+# Build artifacts and local database state
+build/
+dist/
+postgres_data/

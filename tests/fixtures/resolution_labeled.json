@@ -1,0 +1,31 @@
+[
+  {
+    "label": "milk-toned",
+    "item": {"store": "store-a", "sku": "milk-1", "title": "Amul Taaza Toned Milk 500 ml", "quantity_text": "500 ml", "attributes": {"brand": "Amul"}},
+    "correct_product_id": "amul-toned-500",
+    "candidates": [
+      {"product_id": "amul-full-500", "name": "Amul Gold Full Cream Milk 500 ml", "brand": "Amul", "quantity": "500 ml"},
+      {"product_id": "amul-toned-500", "name": "Amul Taaza Toned Milk 500 ml", "brand": "Amul", "quantity": "500 ml"},
+      {"product_id": "mother-dairy-toned", "name": "Mother Dairy Toned Milk 500 ml", "brand": "Mother Dairy", "quantity": "500 ml"}
+    ]
+  },
+  {
+    "label": "cookies-variant",
+    "item": {"store": "store-a", "sku": "cookie-1", "title": "Britannia Good Day Butter Cookies 200 g", "quantity_text": "200 g", "attributes": {"brand": "Britannia"}},
+    "correct_product_id": "good-day-butter-200",
+    "candidates": [
+      {"product_id": "good-day-cashew-200", "name": "Britannia Good Day Cashew Cookies 200 g", "brand": "Britannia", "quantity": "200 g"},
+      {"product_id": "good-day-butter-200", "name": "Britannia Good Day Butter Cookies 200 g", "brand": "Britannia", "quantity": "200 g"},
+      {"product_id": "britannia-marie-200", "name": "Britannia Marie Gold Biscuits 200 g", "brand": "Britannia", "quantity": "200 g"}
+    ]
+  },
+  {
+    "label": "volume-not-mass",
+    "item": {"store": "store-a", "sku": "oil-1", "title": "Fortune Sunlite Refined Sunflower Oil 1 l", "quantity_text": "1 l", "attributes": {"brand": "Fortune"}},
+    "correct_product_id": "fortune-oil-1000",
+    "candidates": [
+      {"product_id": "fortune-oil-1000", "name": "Fortune Sunlite Refined Sunflower Oil 1 l", "brand": "Fortune", "quantity": "1 l"},
+      {"product_id": "fortune-oil-1000g", "name": "Fortune Sunlite Refined Sunflower Oil 1 kg", "brand": "Fortune", "quantity": "1 kg"}
+    ]
+  }
+]

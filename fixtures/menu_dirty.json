@@ -1,0 +1,41 @@
+{
+  "menu": {
+    "categories": [
+      {
+        "name": "Drinks",
+        "items": [
+          {
+            "id": "tea",
+            "name": "Masala Chai",
+            "price": "120.00",
+            "quantity": "250 ml",
+            "availability_windows": [{"days": ["mon", "tue"], "start": "08:00", "end": "12:00"}],
+            "modifiers": [
+              {"name": "Milk choice", "options": [{"id": "oat", "name": "Oat milk", "price": "20.00"}]}
+            ],
+            "variants": [
+              {"id": "small", "name": "Small", "price": "120.00", "size": "250 ml"},
+              {"id": "large", "name": "Large", "price": "180.00", "size": "400 ml"}
+            ]
+          }
+        ],
+        "categories": [
+          {
+            "name": "Coffee",
+            "items": [
+              {"id": "espresso", "name": "Espresso", "price": "90.00", "availability": true}
+            ]
+          }
+        ]
+      },
+      {
+        "name": "Broken",
+          "items": [
+            "not-an-item",
+            {"id": "missing-title", "price": "25.00"},
+            {"id": "missing-price", "name": "Unpriced tea"}
+          ]
+      }
+    ]
+  }
+}

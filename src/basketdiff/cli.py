@@ -1,0 +1,168 @@
+"""Typer operator commands for sync lifecycle and on-call inspection."""
+
+import json
+import logging
+import sys
+from pathlib import Path
+from typing import Annotated, Any
+from uuid import UUID
+
+import psycopg
+import typer
+from psycopg import Connection
+from pydantic import ValidationError
+
+from basketdiff.adapters.base import AdapterFeedError
+from basketdiff.adapters.csv import SupermarketCSVAdapter
+from basketdiff.db.connection import connect_database
+from basketdiff.db.migrations import apply_migrations
+from basketdiff.db.queries import DEFAULT_FRESHNESS_SLA_SECONDS, get_freshness_report
+from basketdiff.db.replay import replay_dead_letters
+from basketdiff.db.repository import CatalogRepository, IngestionResult
+from basketdiff.db.schema_gaps import find_schema_gaps
+from basketdiff.resolution.resolver import EntityResolver
+from basketdiff.schemas.models import RawPartnerItem, SchemaGapObservation, StoreOffer
+from basketdiff.units import QuantityParseError, normalize_quantity
+
+app = typer.Typer(no_args_is_help=True, help="BasketDiff catalog and on-call operations")
+logger = logging.getLogger(__name__)
+
+
+def _report_error(error: Exception) -> None:
+    typer.echo(f"basketdiff: {error}", err=True)
+    raise typer.Exit(code=2)
+
+
+@app.command()
+def approve(
+    run_id: Annotated[UUID, typer.Option("--run-id", help="Quarantined sync run UUID")],
+) -> None:
+    """Apply a quarantined full-store snapshot after operator review."""
+    try:
+        with connect_database() as connection:
+            apply_migrations(connection)
+            result = CatalogRepository(connection).approve_quarantined_run(run_id)
+    except (ValueError, psycopg.Error) as error:
+        _report_error(error)
+    typer.echo(
+        f"Approved run {run_id}: {result.new_offers} new, {result.changed_offers} changed, "
+        f"{result.unchanged_offers} unchanged, {result.vanished_offers} vanished."
+    )
+
+
+def ingest_csv_snapshot(
+    connection: Connection[tuple[Any, ...]], store: str, csv_path: Path
+) -> tuple[UUID, IngestionResult]:
+    """Run the CSV adapter, entity resolver, and atomic repository write on one connection."""
+    repository = CatalogRepository(connection)
+    run_id = repository.create_sync_run(store)
+    try:
+        adapter = SupermarketCSVAdapter(
+            csv_path,
+            store=store,
+            sync_run_id=run_id,
+            dead_letter_sink=repository,
+        )
+        resolver = EntityResolver(connection)
+        offers: list[StoreOffer] = []
+        schema_gaps: list[SchemaGapObservation] = []
+        for raw in adapter.fetch_stream():
+            item = RawPartnerItem.model_validate(raw.model_dump())
+            schema_gaps.extend(
+                find_schema_gaps(
+                    item.store,
+                    item.attributes,
+                    {"brand", "brands", "brands_tags", "allergens_tags", "labels_tags"},
+                )
+            )
+            if item.price is None:
+                raise ValueError(f"CSV item {item.sku!r} has no price")
+            try:
+                quantity = normalize_quantity(item.quantity_text) if item.quantity_text else None
+            except QuantityParseError as error:
+                raise ValueError(f"invalid quantity for SKU {item.sku!r}: {error}") from error
+            decision = resolver.resolve(item)
+            offers.append(
+                StoreOffer(
+                    store=item.store,
+                    sku=item.sku,
+                    product_id=decision.product_id,
+                    title=item.title,
+                    price=item.price,
+                    quantity=quantity,
+                    source_updated_at=item.source_updated_at,
+                )
+            )
+        result = repository.ingest_batch(run_id, offers, schema_gaps)
+    except Exception as error:
+        try:
+            repository.fail_sync_run(run_id, error)
+        except Exception:
+            logger.exception("Could not mark CSV sync failed", extra={"sync_run_id": str(run_id)})
+        raise
+    return run_id, result
+
+
+@app.command()
+def sync(
+    store: Annotated[str, typer.Option("--store", help="Source store identifier")],
+    csv_path: Annotated[Path, typer.Option("--csv", exists=True, dir_okay=False)],
+) -> None:
+    """Ingest a complete retailer CSV snapshot."""
+    try:
+        with connect_database() as connection:
+            apply_migrations(connection)
+            run_id, result = ingest_csv_snapshot(connection, store, csv_path)
+    except (AdapterFeedError, OSError, ValueError, ValidationError, psycopg.Error) as error:
+        _report_error(error)
+    typer.echo(
+        f"Sync {run_id}: {result.new_offers} new, {result.changed_offers} changed, "
+        f"{result.unchanged_offers} unchanged, {result.vanished_offers} vanished; "
+        f"{result.schema_gaps_recorded} schema gaps."
+    )
+    if result.quarantined:
+        typer.echo("Quarantined: " + ", ".join(result.quarantine_reasons), err=True)
+        raise typer.Exit(code=3)
+
+
+@app.command("replay-dlq")
+def replay_dlq(
+    run_id: Annotated[UUID, typer.Option("--run-id", help="Original sync run UUID")],
+) -> None:
+    """Replay corrected pending dead letters from a previous sync run."""
+    try:
+        with connect_database() as connection:
+            apply_migrations(connection)
+            replay_id, result = replay_dead_letters(connection, run_id)
+    except (ValueError, psycopg.Error, ValidationError) as error:
+        _report_error(error)
+    typer.echo(
+        f"Replay {replay_id}: {result.new_offers} new, {result.changed_offers} changed, "
+        f"{result.unchanged_offers} unchanged."
+    )
+
+
+@app.command("freshness-check")
+def freshness_check(
+    sla_seconds: Annotated[int, typer.Option(min=1)] = DEFAULT_FRESHNESS_SLA_SECONDS,
+) -> None:
+    """Report stores whose last clean snapshot exceeds the freshness SLA."""
+    try:
+        with connect_database() as connection:
+            apply_migrations(connection)
+            report = get_freshness_report(connection, sla_seconds=sla_seconds)
+    except (ValueError, psycopg.Error) as error:
+        _report_error(error)
+    typer.echo(json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True))
+    if not report.healthy:
+        raise typer.Exit(code=1)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the requested operator command."""
+    app(args=argv)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

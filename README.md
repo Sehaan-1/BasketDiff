@@ -1,0 +1,175 @@
+# BasketDiff
+
+BasketDiff is a grocery catalog normalization and comparison project. It provides validated
+catalog contracts, quantity normalization, transactional PostgreSQL offer history, partner-feed
+adapters, hybrid entity resolution, bad-feed protection, offer analytics, operational APIs, and
+an on-call CLI.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CSV[Retailer CSV] --> AD[Streaming adapters]
+    OFF[Open Food Facts] --> AD
+    MENU[Restaurant menu JSON] --> AD
+    AD --> VAL[Pydantic validation]
+    VAL -->|valid items| RES[Entity resolver]
+    VAL -->|invalid payloads| DLQ[(Dead-letter queue)]
+    RES --> SNAP[Snapshot staging + circuit breaker]
+    SNAP -->|clean/approved| SCD[(PostgreSQL SCD2 offers)]
+    SNAP --> GAPS[(Schema-gap observations)]
+    SCD --> ANA[Analytics and read queries]
+    GAPS --> ANA
+    DLQ -->|correct + replay| SNAP
+    ANA --> API[FastAPI]
+    ANA --> CLI[Typer on-call CLI]
+```
+
+The repository layer owns atomic snapshot application and migration management. Invalid input
+is retained in the DLQ; truncated or anomalous full snapshots are quarantined before live offers
+change. DLQ replay is a partial `DLQ_REPLAY` run, not a full-store snapshot, so it cannot expire
+unrelated SKUs.
+
+## One-command local demo
+
+Requires Docker Compose. From the repository root:
+
+```sh
+docker compose up --build
+```
+
+This starts PostgreSQL 16, loads a three-item demo CSV snapshot, and starts the API on port
+8000. Open <http://localhost:8000/docs> for the interactive API. The demo CLI sync applies the
+migrations and populates the sample catalog before Uvicorn starts. To stop the stack, press
+Ctrl-C; add `-d` to run it detached.
+
+## Development and validation
+
+Requires Python 3.11+ and PostgreSQL 16 for database integration tests.
+
+```sh
+python -m pip install -e '.[dev]'
+ruff check .
+ruff format --check .
+mypy --strict src/basketdiff
+pytest
+```
+
+Start the local database before running the PostgreSQL integration tests:
+
+```sh
+docker compose up -d postgres
+export DATABASE_URL='postgresql://basketdiff:basketdiff-local@localhost:5432/basketdiff'
+pytest
+```
+
+Integration tests skip when `DATABASE_URL` is not set. CI provisions PostgreSQL 16 and runs
+them against a real server. The repository uses versioned SQL migrations, checks migration
+checksums, and requires idle connections for repository operations.
+
+## Feed adapters and data contracts
+
+`BaseStoreAdapter.fetch_stream()` yields validated `RawPartnerItem` records. The Open Food
+Facts adapter pages with bounded HTTPX timeouts and retries; the supermarket CSV adapter
+streams records without loading the file into memory; and the menu JSON adapter walks nested
+category trees and emits explicit sellable variants. GTIN values are checksum validated.
+Malformed records go through a required `DeadLetterSink`; its fixed-size batches preserve
+Pydantic error codes. If the sink cannot persist a batch, the adapter fails visibly rather than
+silently dropping rejected rows. Menu modifier options and availability windows remain
+flattened attributes to avoid inventing SKU combinations.
+
+The quantity parser supports mass (`mg`, `g`, `kg`), volume (`ml`, `l`), and item counts
+(`pc`, `pcs`, `piece`, `pieces`, `count`, `ct`), including multipacks such as `2 x 250 ml`.
+Unknown or malformed units are rejected rather than guessed. Offer history is keyed by
+`(store, sku)`; a stable content fingerprint of price, total base quantity/unit, stock status,
+and title prevents unchanged offers from generating new SCD2 versions. Older
+`source_updated_at` values cannot replace a newer current offer. Unmapped partner JSON paths
+can be recorded with inferred types and bounded sample values.
+
+## Resolution and feed safety
+
+`EntityResolver` provides exact GTIN resolution, bounded PostgreSQL trigram candidate retrieval,
+explainable title/brand/size scoring, a strict unit-family guard, and transactional manual SKU
+overrides. Clear candidates at or above 0.85 can auto-link; scores from 0.60 inclusive to below
+0.85 and near-ties require review; lower scores create a canonical product. Malformed non-empty
+quantity text always requires review unless an explicit override or exact GTIN already resolves
+the item. Use `EntityResolver.set_override(store, sku, product_id, reason)` to persist a
+human-reviewed mapping; a target product must already exist. Review decisions themselves are
+returned to the caller and are not persisted as a queue in the current implementation.
+
+Full-store snapshot processing treats each completed sync run as a full store snapshot. Before
+modifying current offers, the repository computes vanished-SKU, zero-price, and greater-than-3x
+price-spike percentages.
+Defaults quarantine at 20%, 5%, and 1%, respectively. Quarantined runs preserve the exact staged
+snapshot without changing live offers; review and explicitly approve one with:
+
+```sh
+basketdiff approve --run-id <sync-run-uuid>
+```
+
+Approval applies the snapshot atomically and closes previously current SKUs that are absent. A
+pending quarantine blocks later sync runs for that store. SCD2 shrinkflation analysis reports
+the exact Decimal effective unit-price hike for pack-size decreases at flat or higher prices.
+`rank_substitutes` returns current in-stock offers from the same store/category/unit family,
+ordered by price per 100 base units; supplied allergen and dietary-tag exclusions are deny-lists
+and fail closed when corresponding candidate metadata is incomplete.
+
+## API and operator CLI
+
+Run `uvicorn basketdiff.api:app --host 0.0.0.0 --port 8000` to serve the API. Pending database
+migrations are applied once during application startup, not on each request. `MIGRATOR_DATABASE_URL`
+can provide a migration-capable connection; it defaults to `DATABASE_URL` for local development
+and the demo. In production, use a privileged `MIGRATOR_DATABASE_URL` and a least-privilege,
+read-only `DATABASE_URL` for API requests. Request connections also set PostgreSQL's
+`default_transaction_read_only` session default.
+
+Read endpoints are:
+
+- `GET /products/{id}/history` — bounded SCD2 history for a canonical product.
+- `GET /alerts/shrinkflation` — paginated shrinkflation transitions, optionally filtered by store.
+- `GET /substitutes/{sku}?store=...` — ranked same-store alternatives with optional allergen and
+dietary-tag deny-lists.
+- `GET /schema-gaps` — paginated unmapped-field observations.
+- `GET /health/freshness?sla_seconds=...` — per-store clean-snapshot timestamp, age, stale flag,
+and aggregate health. Stores without a clean sync are stale.
+
+The Typer commands are `basketdiff sync --store <store> --csv <path>`,
+`basketdiff approve --run-id <uuid>`, `basketdiff replay-dlq --run-id <uuid>`, and
+`basketdiff freshness-check --sla-seconds <seconds>`. Replay reads pending DLQ payloads in stable
+ID order; after repairing a payload, rerunning the command creates a linked replay run and marks
+only successfully replayed DLQ rows complete.
+
+## Measured results (local reference run)
+
+These are local reference measurements, not performance or quality claims about a production
+PostgreSQL deployment:
+
+- **10,000-row CSV adapter microbenchmark:** 0.141 seconds, about **71,133 validated rows/second**.
+  This only measures CSV streaming and Pydantic validation; it is not ingestion throughput. Re-run
+  with `PYTHONPATH=src python scripts/benchmark_10k_csv.py`.
+- **10,000-row DB-backed sync:** **102.7 seconds**, about **97 rows/second**, and **82.1 MiB peak
+  process RSS** on Python 3.11.2 with local embedded PostgreSQL 16.2. All 10,000 offers were resolved
+  into new products and committed, with 10,000 synthetic schema-gap observations. This includes CSV
+  reading, validation, quantity normalization, entity resolution and its product writes, offer/SCD2
+  persistence, and schema-gap persistence. Database/schema setup, migrations, and synthetic CSV
+  generation are outside the timed interval; peak RSS is the process high-water mark for the whole
+  benchmark command. Re-run against a disposable PostgreSQL database with
+  `DATABASE_URL=... python scripts/benchmark_10k_sync.py --rows 10000`. The script uses a unique
+  temporary schema and drops it afterward; the database role needs schema-creation privileges and
+  `pg_trgm` available in `public`.
+- **Resolution scorer smoke test:** **100% / 100% top-1 precision / recall (3/3)** on the checked-in
+  fixture, ranking only provided candidates with the local scoring function. This is not an
+  end-to-end resolver evaluation or a representative quality estimate. Re-run with
+  `PYTHONPATH=src python scripts/evaluate_resolution_fixture.py`.
+- **Test suite:** **96 passed** against PostgreSQL 16 in the local validation run. CI also runs the
+  PostgreSQL integration tests against PostgreSQL 16.
+
+## Design notes and rationale
+
+See [`docs/what and why/01-foundation.md`](docs/what%20and%20why/01-foundation.md),
+[`docs/what and why/02-scd2-and-schema-gap-storage.md`](docs/what%20and%20why/02-scd2-and-schema-gap-storage.md),
+[`docs/what and why/03-partner-adapters-and-dlq-isolation.md`](docs/what%20and%20why/03-partner-adapters-and-dlq-isolation.md),
+[`docs/what and why/04-hybrid-resolution-and-overrides.md`](docs/what%20and%20why/04-hybrid-resolution-and-overrides.md),
+[`docs/what and why/05-bad-feed-circuit-breaker-shrinkflation-substitutes.md`](docs/what%20and%20why/05-bad-feed-circuit-breaker-shrinkflation-substitutes.md),
+and [`docs/what and why/06-api-cli-and-fault-injection.md`](docs/what%20and%20why/06-api-cli-and-fault-injection.md)
+for contracts, decisions, and operational boundaries.

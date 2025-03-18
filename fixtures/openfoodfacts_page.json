@@ -1,0 +1,25 @@
+{
+  "page": 1,
+  "page_count": 1,
+  "products": [
+    {
+      "code": "4006381333931",
+      "product_name": "Test Cereal",
+      "quantity": "500 g",
+      "brands": "Example Foods",
+      "categories_tags": ["en:breakfast-cereals"],
+      "allergens_tags": ["en:gluten"],
+      "last_modified_t": 1765363200,
+      "labels_tags": ["en:organic"]
+    },
+    {
+      "code": "4006381333932",
+      "product_name": "Bad Check Digit",
+      "quantity": "250 g"
+    },
+    {
+      "code": "4006381333931",
+      "quantity": "1 kg"
+    }
+  ]
+}
