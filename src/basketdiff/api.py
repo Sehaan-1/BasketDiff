@@ -19,6 +19,13 @@ from basketdiff.db.queries import (
     get_product_history,
     get_schema_gaps,
 )
+from basketdiff.errors import BasketDiffError
+
+
+def _http_error(error: ValueError) -> HTTPException:
+    """Map a domain failure to HTTP using its declared status code."""
+    status_code = error.status_code if isinstance(error, BasketDiffError) else 400
+    return HTTPException(status_code=status_code, detail=str(error))
 
 
 def create_app() -> FastAPI:
@@ -50,7 +57,7 @@ def create_app() -> FastAPI:
         try:
             history = get_product_history(conn, id, limit=limit, offset=offset)
         except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
+            raise _http_error(error) from error
         if history is None:
             raise HTTPException(status_code=404, detail="product not found")
         return history
@@ -65,7 +72,7 @@ def create_app() -> FastAPI:
         try:
             return find_shrinkflation(conn, store=store, limit=limit, offset=offset)
         except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
+            raise _http_error(error) from error
 
     @app.get("/substitutes/{sku}")
     def substitutes(
@@ -88,13 +95,7 @@ def create_app() -> FastAPI:
                 offset=offset,
             )
         except ValueError as error:
-            if "does not exist" in str(error):
-                status = 404
-            elif "not OUT_OF_STOCK" in str(error):
-                status = 409
-            else:
-                status = 400
-            raise HTTPException(status_code=status, detail=str(error)) from error
+            raise _http_error(error) from error
 
     @app.get("/schema-gaps")
     def schema_gaps(
@@ -106,7 +107,7 @@ def create_app() -> FastAPI:
         try:
             return get_schema_gaps(conn, store=store, limit=limit, offset=offset)
         except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
+            raise _http_error(error) from error
 
     @app.get("/health/freshness")
     def freshness(
@@ -116,7 +117,7 @@ def create_app() -> FastAPI:
         try:
             report = get_freshness_report(conn, sla_seconds=sla_seconds)
         except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
+            raise _http_error(error) from error
         return report
 
     return app

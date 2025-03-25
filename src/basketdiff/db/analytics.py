@@ -8,6 +8,7 @@ from psycopg import Connection
 from psycopg.pq import TransactionStatus
 
 from basketdiff.db.analytics_models import ShrinkflationEvent, SubstituteCandidate
+from basketdiff.errors import SourceOfferNotFoundError, SourceOfferNotOutOfStockError
 from basketdiff.schemas.models import Unit
 
 
@@ -126,10 +127,10 @@ def rank_substitutes(
         (store, sku),
     ).fetchone()
     if target is None:
-        raise ValueError(f"current source offer does not exist: {store}/{sku}")
+        raise SourceOfferNotFoundError(f"current source offer does not exist: {store}/{sku}")
     in_stock, product_id, category, base_unit = target
     if in_stock:
-        raise ValueError(f"source offer is not OUT_OF_STOCK: {store}/{sku}")
+        raise SourceOfferNotOutOfStockError(f"source offer is not OUT_OF_STOCK: {store}/{sku}")
     if product_id is None or category is None or base_unit is None:
         return ()
 
