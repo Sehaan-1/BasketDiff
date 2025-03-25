@@ -45,14 +45,23 @@ Ctrl-C; add `-d` to run it detached.
 
 ## Development and validation
 
-Requires Python 3.11+ and PostgreSQL 16 for database integration tests.
+Requires Python 3.11+ and PostgreSQL 16 for database integration tests. Dependency resolution is
+pinned in `uv.lock`; CI installs from it with `uv sync --frozen`, so the verified versions are
+exact rather than whatever latest satisfies the ranges in `pyproject.toml`.
 
 ```sh
-python -m pip install -e '.[dev]'
-ruff check .
-ruff format --check .
-mypy --strict src/basketdiff
-pytest
+uv sync --frozen --extra dev
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy --strict src/basketdiff
+uv run pytest
+```
+
+Plain `pip` works too, but install the exported lock instead of resolving freely:
+
+```sh
+python -m pip install --require-hashes -r requirements-dev.lock
+python -m pip install --no-deps --no-build-isolation -e .
 ```
 
 Start the local database before running the PostgreSQL integration tests:
@@ -60,8 +69,35 @@ Start the local database before running the PostgreSQL integration tests:
 ```sh
 docker compose up -d postgres
 export DATABASE_URL='postgresql://basketdiff:basketdiff-local@localhost:5432/basketdiff'
-pytest
+uv run pytest
 ```
+
+Integration tests skip when `DATABASE_URL` is not set. CI provisions PostgreSQL 16 and runs
+them against a real server. The repository uses versioned SQL migrations, checks migration
+checksums, and requires idle connections for repository operations.
+
+### Offline installs
+
+Nothing is fetched at runtime, so an air-gapped machine can build and test from a prepared
+wheelhouse. On a connected machine that is already synced:
+
+```sh
+python -m pip download -r requirements-dev.lock -d wheelhouse
+python -m pip download -r requirements-build.lock -d wheelhouse
+```
+
+Copy `wheelhouse/` to the offline machine, then:
+
+```sh
+python -m venv .venv
+.venv/bin/pip install --no-index --find-links wheelhouse -r requirements-dev.lock
+.venv/bin/pip install --no-index --find-links wheelhouse --no-build-isolation --no-deps -e .
+.venv/bin/pytest
+```
+
+The Docker image follows the same idea: it installs `requirements.lock` and
+`requirements-build.lock` with hash checking before building the project, so a warm image cache
+makes `docker compose up` offline-safe.
 
 Integration tests skip when `DATABASE_URL` is not set. CI provisions PostgreSQL 16 and runs
 them against a real server. The repository uses versioned SQL migrations, checks migration

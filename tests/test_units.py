@@ -1,11 +1,14 @@
 from decimal import Decimal
 
 import pytest
-from hypothesis import given, settings
-from hypothesis import strategies as st
 
 from basketdiff.schemas.models import NormalizedQuantity, price_per_100_base
 from basketdiff.units import QuantityParseError, normalize_quantity
+
+hypothesis = pytest.importorskip("hypothesis")
+given = hypothesis.given
+settings = hypothesis.settings
+st = pytest.importorskip("hypothesis.strategies")
 
 
 @pytest.mark.parametrize(

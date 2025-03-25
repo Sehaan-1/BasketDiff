@@ -106,7 +106,7 @@ class OpenFoodFactsAdapter:
                 wait_none()
                 if retry_max_wait_seconds == 0
                 else wait_exponential_jitter(
-                    multiplier=min(0.25, retry_max_wait_seconds),
+                    initial=min(0.25, retry_max_wait_seconds),
                     max=retry_max_wait_seconds,
                     jitter=min(0.25, retry_max_wait_seconds),
                 )
