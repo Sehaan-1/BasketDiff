@@ -38,7 +38,7 @@ def database() -> Iterator[Database]:
         connection.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public")
         connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
         connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
-        assert len(apply_migrations(connection)) == 5
+        assert len(apply_migrations(connection)) == 6
         yield Database(connection)
         connection.execute("SET search_path TO public")
         connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))

@@ -43,6 +43,7 @@ def database() -> Iterator[DatabaseFixture]:
             "0003_feed_safety_and_offer_analytics.sql",
             "0004_api_cli_and_dlq_replay.sql",
             "0005_product_history_index.sql",
+            "0006_sync_run_ordering.sql",
         )
         yield DatabaseFixture(connection)
         connection.execute("SET search_path TO public")

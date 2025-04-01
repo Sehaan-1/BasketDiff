@@ -144,7 +144,11 @@ basketdiff approve --run-id <sync-run-uuid>
 ```
 
 Approval applies the snapshot atomically and closes previously current SKUs that are absent. A
-pending quarantine blocks later sync runs for that store. SCD2 shrinkflation analysis reports
+pending quarantine blocks later sync runs for that store. Snapshots for one store apply in
+start order: an older run that reaches application after a newer snapshot has completed is
+refused with `StaleSyncRunError` and recorded as `SUPERSEDED` instead of overwriting newer
+offers, so overlapping feeds cannot run last-writer-wins. `DLQ_REPLAY` runs are partial and
+exempt from that fence. SCD2 shrinkflation analysis reports
 the exact Decimal effective unit-price hike for pack-size decreases at flat or higher prices.
 `rank_substitutes` returns current in-stock offers from the same store/category/unit family,
 ordered by price per 100 base units; supplied allergen and dietary-tag exclusions are deny-lists
@@ -197,7 +201,7 @@ PostgreSQL deployment:
   fixture, ranking only provided candidates with the local scoring function. This is not an
   end-to-end resolver evaluation or a representative quality estimate. Re-run with
   `PYTHONPATH=src python scripts/evaluate_resolution_fixture.py`.
-- **Test suite:** **96 passed** against PostgreSQL 16 in the local validation run. CI also runs the
+- **Test suite:** **118 passed** against PostgreSQL 16 in the local validation run. CI also runs the
   PostgreSQL integration tests against PostgreSQL 16.
 
 ## Design notes and rationale

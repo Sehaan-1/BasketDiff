@@ -55,6 +55,7 @@ def database() -> Iterator[DatabaseFixture]:
             "0003_feed_safety_and_offer_analytics.sql",
             "0004_api_cli_and_dlq_replay.sql",
             "0005_product_history_index.sql",
+            "0006_sync_run_ordering.sql",
         )
         yield DatabaseFixture(connection, schema)
         connection.execute("SET search_path TO public")
@@ -300,23 +301,38 @@ def test_same_sku_concurrent_batches_keep_one_current_version(database: Database
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
+    from basketdiff.db.repository import StaleSyncRunError
+
     barrier = Barrier(2)
 
-    def write_identical_offer() -> IngestionResult:
+    def write_identical_offer() -> IngestionResult | StaleSyncRunError:
         repository, connection = database.create_repository()
         try:
             run_id: UUID = repository.create_sync_run("store-a")
             barrier.wait(timeout=10)
             return repository.ingest_batch(run_id, [make_offer()])
+        except StaleSyncRunError as error:
+            # Overlapping snapshots for one store commit in start order; the older run may
+            # arrive second and is refused instead of rewriting the already-applied snapshot.
+            return error
         finally:
             connection.close()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: write_identical_offer(), range(2)))
+        outcomes = list(pool.map(lambda _: write_identical_offer(), range(2)))
 
-    assert sorted(result.new_offers for result in results) == [0, 1]
-    assert sum(result.unchanged_offers for result in results) == 1
+    results = [outcome for outcome in outcomes if isinstance(outcome, IngestionResult)]
+    refusals = [outcome for outcome in outcomes if isinstance(outcome, StaleSyncRunError)]
+    assert len(results) + len(refusals) == 2
+    assert sum(result.new_offers for result in results) == 1
     assert len(current_rows(database)) == 1
+    assert database.connection.execute(
+        "SELECT count(*) FROM sync_runs WHERE status = 'SUPERSEDED'"
+    ).fetchone() == (len(refusals),)
+    for refusal in refusals:
+        assert database.connection.execute(
+            "SELECT status, superseded_by FROM sync_runs WHERE id = %s", (refusal.run_id,)
+        ).fetchone() == ("SUPERSEDED", refusal.superseded_by)
 
 
 def test_override_wins_over_gtin_and_persists(database: DatabaseFixture) -> None:

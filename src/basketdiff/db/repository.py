@@ -5,7 +5,7 @@ import logging
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from psycopg import Connection
 from psycopg.pq import TransactionStatus
@@ -17,6 +17,24 @@ from basketdiff.db.snapshot import SnapshotStager
 from basketdiff.schemas.models import DeadLetterRecord, SchemaGapObservation, StoreOffer
 
 logger = logging.getLogger(__name__)
+
+
+class StaleSyncRunError(ValueError):
+    """Raised when a snapshot run started earlier than an already-applied snapshot.
+
+    Snapshot data is only monotonic in start order: a later-started run is assumed to carry a
+    feed at least as fresh as an earlier one. Applying the older run after the newer one
+    committed would resurrect expired offers and regress prices, so it is refused and recorded
+    as ``SUPERSEDED`` instead.
+    """
+
+    def __init__(self, run_id: uuid.UUID, superseded_by: uuid.UUID) -> None:
+        self.run_id = run_id
+        self.superseded_by = superseded_by
+        super().__init__(
+            f"sync run {run_id} is stale: newer snapshot {superseded_by} "
+            f"has already been applied for this store"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,18 +181,22 @@ class CatalogRepository:
             gap_batch = tuple(schema_gaps)
             with self._connection.transaction():
                 run = self._connection.execute(
-                    "SELECT store, status, run_type FROM sync_runs WHERE id = %s FOR UPDATE",
+                    "SELECT store, status, run_type, run_seq FROM sync_runs "
+                    "WHERE id = %s FOR UPDATE",
                     (run_id,),
                 ).fetchone()
                 if run is None:
                     raise ValueError(f"sync run does not exist: {run_id}")
-                run_store, run_status, run_type = run
+                run_store, run_status, run_type, run_seq = run
                 if replay_dlq_item_ids and run_type != "DLQ_REPLAY":
                     raise ValueError("DLQ replay items require a DLQ_REPLAY run")
                 if run_status != "RUNNING":
                     raise ValueError(f"sync run is not RUNNING: {run_id}")
                 self._validate_batch(run_store, offer_batch, gap_batch)
                 self._snapshot.acquire_store_lock(run_store)
+                # Order before quarantine checks: a stale run must be retired as SUPERSEDED
+                # even when a newer run also happens to be awaiting approval.
+                self._fence_stale_snapshot(run_id, run_store, run_seq=run_seq, run_type=run_type)
                 self._snapshot.reject_other_quarantine(run_id, run_store)
                 self._acquire_offer_locks(offer_batch)
                 self._snapshot.stage(run_id, offer_batch)
@@ -280,10 +302,13 @@ class CatalogRepository:
         except Exception as error:
             if not _allow_ambient_transaction:
                 try:
-                    self._mark_run_failed(run_id, error)
+                    if isinstance(error, StaleSyncRunError):
+                        self._mark_run_superseded(run_id, error.superseded_by)
+                    else:
+                        self._mark_run_failed(run_id, error)
                 except Exception:
                     logger.exception(
-                        "Could not mark failed catalog sync",
+                        "Could not record terminal catalog sync state",
                         extra={"sync_run_id": str(run_id)},
                     )
             logger.exception(
@@ -321,12 +346,22 @@ class CatalogRepository:
     def approve_quarantined_run(self, run_id: uuid.UUID) -> IngestionResult:
         """Explicitly apply a retained snapshot; repeated approval is a no-op."""
         self._require_idle_connection()
+        try:
+            return self._apply_quarantined_run(run_id)
+        except StaleSyncRunError as error:
+            # The ordering decision is final: retire the stale quarantine in its own committed
+            # transaction so it neither blocks the store nor stays approvable. This mirrors the
+            # stale-snapshot path in `ingest_batch`.
+            self._mark_run_superseded(run_id, error.superseded_by)
+            raise
+
+    def _apply_quarantined_run(self, run_id: uuid.UUID) -> IngestionResult:
         with self._connection.transaction():
             run = self._connection.execute(
                 """
                 SELECT store, status, approved_at, new_offer_count, changed_offer_count,
                        unchanged_offer_count, vanished_offer_count, quality_metrics,
-                       quarantine_reasons
+                       quarantine_reasons, run_seq
                 FROM sync_runs WHERE id = %s FOR UPDATE
                 """,
                 (run_id,),
@@ -343,6 +378,7 @@ class CatalogRepository:
                 vanished_count,
                 quality_report,
                 stored_reasons,
+                run_seq,
             ) = run
             if status == "COMPLETED" and approved_at is not None:
                 return IngestionResult(
@@ -358,6 +394,7 @@ class CatalogRepository:
                 raise ValueError(f"sync run is not awaiting approval: {run_id}")
 
             self._snapshot.acquire_store_lock(store)
+            self._fence_stale_snapshot(run_id, store, run_seq=run_seq, run_type="SNAPSHOT")
             new_count, changed_count, unchanged_count = self._snapshot.apply_staged(run_id)
             vanished_count = self._snapshot.expire_missing(run_id, store)
             self._connection.execute(
@@ -396,6 +433,57 @@ class CatalogRepository:
     def _require_idle_connection(self) -> None:
         if self._connection.info.transaction_status is not TransactionStatus.IDLE:
             raise RuntimeError("repository operations require an idle connection")
+
+    def _fence_stale_snapshot(
+        self, run_id: uuid.UUID, run_store: str, *, run_seq: int, run_type: str
+    ) -> None:
+        """Refuse to apply a snapshot that started before a newer applied snapshot.
+
+        Must run after the caller holds the store lock and locked this run row, so the check
+        and any application of this snapshot are serialized against every other snapshot for
+        the same store. A newer run that merely started but has not applied yet does not block
+        this one: whichever reaches this point first applies, and any still-running older run
+        is fenced out when it arrives. Only completed ``SNAPSHOT`` runs fence: a partial
+        ``DLQ_REPLAY`` is exempt from start ordering. The raised error is recorded as
+        ``SUPERSEDED`` by the caller in a separate transaction after this one rolls back.
+        """
+        if run_type != "SNAPSHOT":
+            return
+        blocker = self._connection.execute(
+            """
+            SELECT id FROM sync_runs
+            WHERE store = %s AND run_type = 'SNAPSHOT'
+              AND status = 'COMPLETED' AND run_seq > %s
+            ORDER BY run_seq
+            LIMIT 1
+            """,
+            (run_store, run_seq),
+        ).fetchone()
+        if blocker is None:
+            return
+        superseder = cast(uuid.UUID, blocker[0])
+        logger.warning(
+            "Refusing stale catalog sync snapshot",
+            extra={"sync_run_id": str(run_id), "superseded_by": str(superseder)},
+        )
+        raise StaleSyncRunError(run_id, superseder)
+
+    def _mark_run_superseded(self, run_id: uuid.UUID, superseded_by: uuid.UUID) -> None:
+        """Retire a run that lost the ordering race; dropped staging leaves nothing to apply."""
+        with self._connection.transaction():
+            self._connection.execute(
+                """
+                UPDATE sync_runs
+                SET status = 'SUPERSEDED',
+                    completed_at = clock_timestamp(),
+                    superseded_by = %s
+                WHERE id = %s AND status IN ('RUNNING', 'QUARANTINED')
+                """,
+                (superseded_by, run_id),
+            )
+            self._connection.execute(
+                "DELETE FROM sync_run_offer_staging WHERE sync_run_id = %s", (run_id,)
+            )
 
     def _validate_batch(
         self,
