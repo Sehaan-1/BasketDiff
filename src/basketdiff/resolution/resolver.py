@@ -43,17 +43,33 @@ class _CandidateRow:
 
 
 class EntityResolver:
-    """Resolve raw source SKUs with durable manual overrides and bounded fuzzy candidates."""
+    """Resolve raw source SKUs with durable manual overrides and bounded fuzzy candidates.
 
-    def __init__(self, connection: Connection[tuple[Any, ...]], candidate_limit: int = 50) -> None:
+    When ``staging_run_id`` is set, CREATE_NEW decisions stage their product for that sync
+    run instead of writing ``canonical_products`` directly, and candidate lookup also sees
+    products staged earlier in the same run. The staged products become canonical only
+    when the run's snapshot is applied or approved, so failed or unapproved feeds cannot
+    influence entity resolution.
+    """
+
+    def __init__(
+        self,
+        connection: Connection[tuple[Any, ...]],
+        candidate_limit: int = 50,
+        *,
+        staging_run_id: uuid.UUID | None = None,
+    ) -> None:
         if (
             isinstance(candidate_limit, bool)
             or not isinstance(candidate_limit, int)
             or not 1 <= candidate_limit <= 1000
         ):
             raise ValueError("candidate_limit must be an integer between 1 and 1000")
+        if staging_run_id is not None and not isinstance(staging_run_id, uuid.UUID):
+            raise ValueError("staging_run_id must be a UUID or None")
         self._connection = connection
         self._candidate_limit = candidate_limit
+        self._staging_run_id = staging_run_id
 
     def resolve(self, item: RawPartnerItem) -> ResolutionResult:
         """Resolve one source item; exact overrides/GTINs precede fuzzy decisions."""
@@ -206,6 +222,18 @@ class EntityResolver:
             """,
             (gtin,),
         ).fetchone()
+        if row is not None:
+            return self._candidate_row(row)
+        if self._staging_run_id is None:
+            return None
+        row = self._connection.execute(
+            """
+            SELECT product_id, name, brand, gtin, base_qty, base_unit
+            FROM canonical_product_staging
+            WHERE sync_run_id = %s AND gtin = %s
+            """,
+            (self._staging_run_id, gtin),
+        ).fetchone()
         return self._candidate_row(row) if row is not None else None
 
     def _find_fuzzy_candidates(
@@ -220,10 +248,18 @@ class EntityResolver:
                 SELECT lower(%s::text) AS title,
                        lower(%s::text) AS brand,
                        %s::text AS base_unit
+            ),
+            products AS (
+                SELECT product_id, name, brand, gtin, base_qty, base_unit
+                FROM canonical_products
+                UNION ALL
+                SELECT product_id, name, brand, gtin, base_qty, base_unit
+                FROM canonical_product_staging
+                WHERE sync_run_id = %s
             )
             SELECT p.product_id, p.name, p.brand, p.gtin, p.base_qty, p.base_unit,
                    public.similarity(lower(p.name), source.title)::float8 AS trigram_similarity
-            FROM canonical_products AS p
+            FROM products AS p
             CROSS JOIN source
             WHERE (
                 lower(p.name) OPERATOR(public.%%) source.title
@@ -238,6 +274,7 @@ class EntityResolver:
                 item.title,
                 brand,
                 quantity.unit if quantity is not None else None,
+                self._staging_run_id,
                 self._candidate_limit,
             ),
         ).fetchall()
@@ -332,27 +369,39 @@ class EntityResolver:
             gtin=item.gtin,
             quantity=quantity,
         )
-        self._connection.execute(
-            """
-            INSERT INTO canonical_products (
-                product_id, name, brand, category, allergens, dietary_tags,
-                allergens_complete, dietary_tags_complete, gtin, base_qty, base_unit
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                canonical.product_id,
-                canonical.name,
-                canonical.brand,
-                canonical.category,
-                Jsonb(sorted(canonical.allergens)),
-                Jsonb(sorted(canonical.dietary_tags)),
-                canonical.allergens_complete,
-                canonical.dietary_tags_complete,
-                canonical.gtin,
-                canonical.quantity.amount if canonical.quantity is not None else None,
-                canonical.quantity.unit if canonical.quantity is not None else None,
-            ),
+        values = (
+            canonical.product_id,
+            canonical.name,
+            canonical.brand,
+            canonical.category,
+            Jsonb(sorted(canonical.allergens)),
+            Jsonb(sorted(canonical.dietary_tags)),
+            canonical.allergens_complete,
+            canonical.dietary_tags_complete,
+            canonical.gtin,
+            canonical.quantity.amount if canonical.quantity is not None else None,
+            canonical.quantity.unit if canonical.quantity is not None else None,
         )
+        if self._staging_run_id is not None:
+            self._connection.execute(
+                """
+                INSERT INTO canonical_product_staging (
+                    sync_run_id, product_id, name, brand, category, allergens, dietary_tags,
+                    allergens_complete, dietary_tags_complete, gtin, base_qty, base_unit
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (self._staging_run_id, *values),
+            )
+        else:
+            self._connection.execute(
+                """
+                INSERT INTO canonical_products (
+                    product_id, name, brand, category, allergens, dietary_tags,
+                    allergens_complete, dietary_tags_complete, gtin, base_qty, base_unit
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                values,
+            )
         return canonical.product_id
 
     @staticmethod

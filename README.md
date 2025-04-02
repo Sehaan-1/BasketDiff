@@ -143,8 +143,11 @@ snapshot without changing live offers; review and explicitly approve one with:
 basketdiff approve --run-id <sync-run-uuid>
 ```
 
-Approval applies the snapshot atomically and closes previously current SKUs that are absent. A
-pending quarantine blocks later sync runs for that store. Snapshots for one store apply in
+Approval applies the snapshot atomically and closes previously current SKUs that are absent. New
+canonical products discovered while resolving a snapshot are staged for that run and become
+canonical only when its offers are applied or approved, so failed or unapproved feeds cannot
+influence future matching. A pending quarantine blocks later sync runs for that store. Snapshots
+for one store apply in
 start order: an older run that reaches application after a newer snapshot has completed is
 refused with `StaleSyncRunError` and recorded as `SUPERSEDED` instead of overwriting newer
 offers, so overlapping feeds cannot run last-writer-wins. `DLQ_REPLAY` runs are partial and

@@ -3,6 +3,7 @@
 import json
 import logging
 import sys
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import UUID
@@ -21,7 +22,12 @@ from basketdiff.db.replay import replay_dead_letters
 from basketdiff.db.repository import CatalogRepository, IngestionResult
 from basketdiff.db.schema_gaps import find_schema_gaps
 from basketdiff.resolution.resolver import EntityResolver
-from basketdiff.schemas.models import RawPartnerItem, SchemaGapObservation, StoreOffer
+from basketdiff.schemas.models import (
+    NormalizedQuantity,
+    RawPartnerItem,
+    SchemaGapObservation,
+    StoreOffer,
+)
 from basketdiff.units import QuantityParseError, normalize_quantity
 
 app = typer.Typer(no_args_is_help=True, help="BasketDiff catalog and on-call operations")
@@ -53,7 +59,13 @@ def approve(
 def ingest_csv_snapshot(
     connection: Connection[tuple[Any, ...]], store: str, csv_path: Path
 ) -> tuple[UUID, IngestionResult]:
-    """Run the CSV adapter, entity resolver, and atomic repository write on one connection."""
+    """Run the CSV adapter, entity resolver, and atomic repository write on one connection.
+
+    Rows are validated while streaming so malformed rows can be dead-lettered independently,
+    then resolution and snapshot ingestion share one transaction: CREATE_NEW products are
+    staged for the run and promoted into the canonical catalog only when this snapshot is
+    applied or, after quarantine, explicitly approved.
+    """
     repository = CatalogRepository(connection)
     run_id = repository.create_sync_run(store)
     try:
@@ -63,8 +75,7 @@ def ingest_csv_snapshot(
             sync_run_id=run_id,
             dead_letter_sink=repository,
         )
-        resolver = EntityResolver(connection)
-        offers: list[StoreOffer] = []
+        parsed: list[tuple[RawPartnerItem, Decimal, NormalizedQuantity | None]] = []
         schema_gaps: list[SchemaGapObservation] = []
         for raw in adapter.fetch_stream():
             item = RawPartnerItem.model_validate(raw.model_dump())
@@ -81,19 +92,26 @@ def ingest_csv_snapshot(
                 quantity = normalize_quantity(item.quantity_text) if item.quantity_text else None
             except QuantityParseError as error:
                 raise ValueError(f"invalid quantity for SKU {item.sku!r}: {error}") from error
-            decision = resolver.resolve(item)
-            offers.append(
-                StoreOffer(
-                    store=item.store,
-                    sku=item.sku,
-                    product_id=decision.product_id,
-                    title=item.title,
-                    price=item.price,
-                    quantity=quantity,
-                    source_updated_at=item.source_updated_at,
+            parsed.append((item, item.price, quantity))
+        with connection.transaction():
+            resolver = EntityResolver(connection, staging_run_id=run_id)
+            offers: list[StoreOffer] = []
+            for item, price, quantity in parsed:
+                decision = resolver.resolve_in_transaction(item)
+                offers.append(
+                    StoreOffer(
+                        store=item.store,
+                        sku=item.sku,
+                        product_id=decision.product_id,
+                        title=item.title,
+                        price=price,
+                        quantity=quantity,
+                        source_updated_at=item.source_updated_at,
+                    )
                 )
+            result = repository.ingest_batch(
+                run_id, offers, schema_gaps, _allow_ambient_transaction=True
             )
-        result = repository.ingest_batch(run_id, offers, schema_gaps)
     except Exception as error:
         try:
             repository.fail_sync_run(run_id, error)

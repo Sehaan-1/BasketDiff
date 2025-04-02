@@ -226,6 +226,10 @@ class CatalogRepository:
                     self._upsert_schema_gap(gap)
 
                 if reasons:
+                    # A quarantined batch must remain approvable: reject offers whose
+                    # products exist neither live nor staged, or approval could never
+                    # apply them and the store would stay blocked.
+                    self._validate_staged_product_links(run_id)
                     self._connection.execute(
                         """
                         UPDATE sync_runs
@@ -247,6 +251,17 @@ class CatalogRepository:
                         quality_metrics=metrics,
                     )
                 else:
+                    remapped_products = self._promote_staged_products(run_id)
+                    if remapped_products:
+                        offer_batch = tuple(
+                            offer.model_copy(
+                                update={"product_id": remapped_products[offer.product_id]}
+                            )
+                            if offer.product_id is not None
+                            and offer.product_id in remapped_products
+                            else offer
+                            for offer in offer_batch
+                        )
                     new_offers, changed_offers, unchanged_offers = self._snapshot.apply(
                         run_id, offer_batch
                     )
@@ -395,6 +410,7 @@ class CatalogRepository:
 
             self._snapshot.acquire_store_lock(store)
             self._fence_stale_snapshot(run_id, store, run_seq=run_seq, run_type="SNAPSHOT")
+            self._promote_staged_products(run_id)
             new_count, changed_count, unchanged_count = self._snapshot.apply_staged(run_id)
             vanished_count = self._snapshot.expire_missing(run_id, store)
             self._connection.execute(
@@ -484,6 +500,90 @@ class CatalogRepository:
             self._connection.execute(
                 "DELETE FROM sync_run_offer_staging WHERE sync_run_id = %s", (run_id,)
             )
+            self._connection.execute(
+                "DELETE FROM canonical_product_staging WHERE sync_run_id = %s", (run_id,)
+            )
+
+    def _validate_staged_product_links(self, run_id: uuid.UUID) -> None:
+        """Reject offers that reference neither a live product nor one staged for this run."""
+        row = self._connection.execute(
+            """
+            SELECT COUNT(*) FROM sync_run_offer_staging AS staged
+            WHERE staged.sync_run_id = %s
+              AND staged.product_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM canonical_products AS live
+                  WHERE live.product_id = staged.product_id
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM canonical_product_staging AS pending
+                  WHERE pending.sync_run_id = %s AND pending.product_id = staged.product_id
+              )
+            """,
+            (run_id, run_id),
+        ).fetchone()
+        if row is not None and row[0]:
+            raise ValueError("batch offers reference unknown canonical products")
+
+    def _promote_staged_products(self, run_id: uuid.UUID) -> dict[str, str]:
+        """Materialize a run's staged products inside the apply/approve transaction.
+
+        A staged product whose GTIN already exists under another ID is remapped onto the
+        live product instead of being duplicated; staged offers are rewritten to the
+        surviving ID. Returns the staged_id -> surviving_id remap.
+        """
+        rows = self._connection.execute(
+            """
+            SELECT product_id, gtin FROM canonical_product_staging
+            WHERE sync_run_id = %s
+            """,
+            (run_id,),
+        ).fetchall()
+        remapped: dict[str, str] = {}
+        for product_id, gtin in rows:
+            if gtin is None:
+                continue
+            existing = self._connection.execute(
+                "SELECT product_id FROM canonical_products WHERE gtin = %s",
+                (gtin,),
+            ).fetchone()
+            if existing is not None and existing[0] != product_id:
+                remapped[product_id] = existing[0]
+        for staged_id, surviving_id in remapped.items():
+            self._connection.execute(
+                """
+                UPDATE sync_run_offer_staging
+                SET product_id = %s
+                WHERE sync_run_id = %s AND product_id = %s
+                """,
+                (surviving_id, run_id, staged_id),
+            )
+            self._connection.execute(
+                """
+                DELETE FROM canonical_product_staging
+                WHERE sync_run_id = %s AND product_id = %s
+                """,
+                (run_id, staged_id),
+            )
+        self._connection.execute(
+            """
+            INSERT INTO canonical_products (
+                product_id, name, brand, category, allergens, dietary_tags,
+                allergens_complete, dietary_tags_complete, gtin, base_qty, base_unit
+            )
+            SELECT product_id, name, brand, category, allergens, dietary_tags,
+                   allergens_complete, dietary_tags_complete, gtin, base_qty, base_unit
+            FROM canonical_product_staging
+            WHERE sync_run_id = %s
+            ON CONFLICT (product_id) DO NOTHING
+            """,
+            (run_id,),
+        )
+        self._connection.execute(
+            "DELETE FROM canonical_product_staging WHERE sync_run_id = %s",
+            (run_id,),
+        )
+        return remapped
 
     def _validate_batch(
         self,
@@ -623,11 +723,16 @@ class CatalogRepository:
 
     def _mark_run_failed(self, run_id: uuid.UUID, error: Exception) -> None:
         with self._connection.transaction():
-            self._connection.execute(
+            updated = self._connection.execute(
                 """
                 UPDATE sync_runs
                 SET status = 'FAILED', completed_at = clock_timestamp(), failure_reason = %s
                 WHERE id = %s AND status = 'RUNNING'
                 """,
                 (type(error).__name__, run_id),
-            )
+            ).rowcount
+            if updated:
+                self._connection.execute(
+                    "DELETE FROM canonical_product_staging WHERE sync_run_id = %s",
+                    (run_id,),
+                )
