@@ -99,6 +99,101 @@ def test_dlq_sku_is_carried_forward_in_small_partial_feed_error(database: Databa
     ).fetchone() == ("10.00",)
 
 
+def test_oversized_rejected_row_is_stored_truncated_and_still_carries_its_sku(
+    database: Database,
+) -> None:
+    """A bounded payload must persist and keep the SKU that protects the current offer."""
+    initial = database.repository.create_sync_run("fault-recovery-store")
+    database.repository.ingest_batch(initial, [offer("sku-0"), offer("sku-1")])
+
+    run_id = database.repository.create_sync_run("fault-recovery-store")
+    csv_data = "sku,title,price\n" + f'sku-0,"{"x" * 200_000}",not-a-price\n'
+    sink_records: list[object] = []
+
+    class Capture:
+        def write_many(self, records: object) -> None:
+            sink_records.append(records)
+
+    adapter = SupermarketCSVAdapter(
+        StringIO(csv_data),
+        store="fault-recovery-store",
+        sync_run_id=run_id,
+        dead_letter_sink=Capture(),
+        max_row_bytes=8 * 1024,
+    )
+    assert list(adapter.fetch_stream()) == []
+
+    batch = sink_records[0]
+    assert isinstance(batch, tuple)
+    assert [record.error_code for record in batch] == ["csv_record_too_large"]
+    assert batch[0].raw_payload["truncated"] is True
+
+    # Persist through the real sink and confirm the stored jsonb is bounded, not 200 KiB.
+    database.repository.write_many(batch)
+    stored = database.connection.execute(
+        "SELECT sku, length(raw_payload::text) FROM dlq_items WHERE sync_run_id = %s",
+        (run_id,),
+    ).fetchone()
+    assert stored is not None
+    # The oversized row had no usable SKU extracted from the malformed line, so it is treated
+    # as unidentified and the snapshot quarantines rather than silently delisting sku-1.
+    assert stored[0] is None
+    assert stored[1] < 40_000
+    result = database.repository.ingest_batch(run_id, [offer("sku-1")])
+    assert result.quarantined is True
+    assert "unidentified_dead_letter_sku" in result.quarantine_reasons
+    assert database.connection.execute(
+        "SELECT count(*) FROM store_offers_scd2 WHERE is_current"
+    ).fetchone() == (2,)
+
+
+def test_oversized_dlq_payload_for_a_known_sku_carries_the_offer_forward(
+    database: Database,
+) -> None:
+    """A truncated but SKU-bearing record still suppresses a false delisting."""
+    from uuid import UUID
+
+    from basketdiff.adapters.dead_letters import DeadLetterBuffer
+
+    initial = database.repository.create_sync_run("fault-recovery-store")
+    database.repository.ingest_batch(initial, [offer("sku-0"), offer("sku-1")])
+
+    run_id: UUID = database.repository.create_sync_run("fault-recovery-store")
+    buffer = DeadLetterBuffer(
+        database.repository,
+        run_id,
+        "fault-recovery-store",
+        batch_size=10,
+        max_bytes=64 * 1024,
+        max_record_bytes=2048,
+        max_buffered_bytes=64 * 1024,
+    )
+    buffer.add_error(
+        sku="sku-0",
+        raw_payload={"sku": "sku-0", "title": "y" * 100_000, "price": "not-a-price"},
+        error_code="decimal_parsing",
+        error_message="price: Input should be a valid decimal",
+    )
+    buffer.flush()
+
+    row = database.connection.execute(
+        "SELECT sku, raw_payload['_basketdiff_truncated'], length(raw_payload::text) "
+        "FROM dlq_items WHERE sync_run_id = %s",
+        (run_id,),
+    ).fetchone()
+    assert row is not None
+    assert row[0] == "sku-0"
+    assert row[1]["reason"] == "payload_exceeds_adapter_limit"
+    assert row[2] <= 4096
+
+    result = database.repository.ingest_batch(run_id, [offer("sku-1")])
+    assert result.quarantined is False
+    assert result.vanished_offers == 0
+    assert database.connection.execute(
+        "SELECT count(*) FROM store_offers_scd2 WHERE is_current"
+    ).fetchone() == (2,)
+
+
 def test_unidentified_dlq_row_quarantines_snapshot(database: Database) -> None:
     initial = database.repository.create_sync_run("fault-recovery-store")
     database.repository.ingest_batch(initial, [offer(f"sku-{index}") for index in range(2)])

@@ -126,7 +126,12 @@ class OpenFoodFactsAdapter:
             self._client.close()
 
     def fetch_stream(self) -> Iterator[RawPartnerItem]:
-        buffer = DeadLetterBuffer(self.dead_letter_sink, self.sync_run_id, self.store)
+        buffer = DeadLetterBuffer(
+            self.dead_letter_sink,
+            self.sync_run_id,
+            self.store,
+            max_buffered_bytes=256 * 1024,
+        )
         try:
             declared_page_count = 1
             for page_number in range(1, self.max_pages + 1):

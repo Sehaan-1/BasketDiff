@@ -109,9 +109,14 @@ checksums, and requires idle connections for repository operations.
 Facts adapter pages with bounded HTTPX timeouts and retries; the supermarket CSV adapter
 streams records without loading the file into memory; and the menu JSON adapter walks nested
 category trees and emits explicit sellable variants. GTIN values are checksum validated.
-Malformed records go through a required `DeadLetterSink`; its fixed-size batches preserve
-Pydantic error codes. If the sink cannot persist a batch, the adapter fails visibly rather than
-silently dropping rejected rows. Menu modifier options and availability windows remain
+Malformed records go through a required `DeadLetterSink`; its batches preserve Pydantic error
+codes and are bounded by both record count and serialized bytes, with a per-record payload
+ceiling, so a few oversized rejected rows cannot consume unbounded memory or force huge
+database writes. A payload over budget keeps its diagnostic keys and records a
+`_basketdiff_truncated` marker with the omitted byte count. CSV rows above `max_row_bytes`
+become one `csv_record_too_large` record carrying a bounded raw-line excerpt, and menu
+documents above `max_document_bytes` are rejected before they are materialized. If the sink
+cannot persist a batch, the adapter fails visibly rather than silently dropping rejected rows. Menu modifier options and availability windows remain
 flattened attributes to avoid inventing SKU combinations.
 
 The quantity parser supports mass (`mg`, `g`, `kg`), volume (`ml`, `l`), and item counts
@@ -204,7 +209,7 @@ PostgreSQL deployment:
   fixture, ranking only provided candidates with the local scoring function. This is not an
   end-to-end resolver evaluation or a representative quality estimate. Re-run with
   `PYTHONPATH=src python scripts/evaluate_resolution_fixture.py`.
-- **Test suite:** **118 passed** against PostgreSQL 16 in the local validation run. CI also runs the
+- **Test suite:** **142 passed** against PostgreSQL 16 in the local validation run. CI also runs the
   PostgreSQL integration tests against PostgreSQL 16.
 
 ## Design notes and rationale

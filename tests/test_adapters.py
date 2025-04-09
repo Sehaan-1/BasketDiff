@@ -287,3 +287,319 @@ def test_dlq_records_require_valid_json_and_error_codes() -> None:
             error_code="csv_parse_error",
             error_message="failed",
         )
+
+
+# --- Dead-letter payload byte bounds ------------------------------------------------------
+
+
+def _serialized_bytes(payload: object) -> int:
+    import json
+
+    return len(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode(
+            "utf-8"
+        )
+    )
+
+
+def test_bound_payload_leaves_a_payload_that_fits_untouched() -> None:
+    from basketdiff.adapters.dead_letters import bound_payload
+
+    payload = {"sku": "sku-1", "price": "not-a-price"}
+    assert bound_payload(payload, max_bytes=4096) == payload
+
+
+def test_bound_payload_truncates_oversized_values_with_explicit_metadata() -> None:
+    from basketdiff.adapters.dead_letters import bound_payload
+
+    payload = {"sku": "sku-1", "title": "x" * 200_000, "price": "not-a-price"}
+    bounded = bound_payload(payload, max_bytes=4096)
+
+    assert _serialized_bytes(bounded) <= 4096
+    # Small values that make the row diagnosable survive.
+    assert bounded["sku"] == "sku-1"
+    assert bounded["price"] == "not-a-price"
+    # The large value keeps a truncated head and the marker records the loss.
+    assert len(bounded["title"]) < 200_000
+    marker = bounded["_basketdiff_truncated"]
+    assert marker["reason"] == "payload_exceeds_adapter_limit"
+    assert marker["max_bytes"] == 4096
+    assert marker["omitted_bytes"] > 190_000
+
+
+def test_bound_payload_honours_budget_for_many_and_multibyte_fields() -> None:
+    from basketdiff.adapters.dead_letters import bound_payload
+
+    many = {f"column_{index}": "y" * 5_000 for index in range(20)}
+    bounded_many = bound_payload(many, max_bytes=2048)
+    assert _serialized_bytes(bounded_many) <= 2048
+    assert "_basketdiff_truncated" in bounded_many
+
+    multibyte = bound_payload({"title": "₹" * 50_000}, max_bytes=1024)
+    assert _serialized_bytes(multibyte) <= 1024
+
+    # Escaping-heavy input (quotes/newlines/backslashes) can grow when serialized.
+    escaped = bound_payload({"raw": '"\n\t\\' * 20_000}, max_bytes=1024)
+    assert _serialized_bytes(escaped) <= 1024
+
+
+def test_bounded_payload_summarizes_a_document_too_large_to_copy() -> None:
+    from basketdiff.adapters.dead_letters import bounded_payload, measure_document
+
+    monster = {f"field_{index}": ["z" * 1000] * 50 for index in range(50)}
+    assert measure_document(monster) > 4096 * 64  # above the summarize threshold
+    summarized = bounded_payload(monster, max_bytes=4096)
+
+    assert summarized["truncated"] is True
+    assert summarized["reason"] == "payload_too_large"
+    assert summarized["approximate_bytes"] == measure_document(monster)
+    assert summarized["payload_summary"]["entry_count"] == 50
+    # The shape summary is tiny; nothing close to the original document is retained.
+    assert _serialized_bytes(summarized) < 4096
+
+
+def test_bounded_payload_truncates_a_payload_above_budget_but_below_summarize() -> None:
+    from basketdiff.adapters.dead_letters import bounded_payload
+
+    # ~100 KiB against a 2 KiB budget: over budget but well under the summarize threshold,
+    # so the diagnostic keys must be kept rather than replaced by a bare shape summary.
+    bounded = bounded_payload(
+        {"sku": "sku-0", "title": "y" * 100_000, "price": "not-a-price"}, max_bytes=2048
+    )
+
+    assert _serialized_bytes(bounded) <= 2048
+    assert bounded["sku"] == "sku-0"
+    assert bounded["price"] == "not-a-price"
+    assert bounded["_basketdiff_truncated"]["reason"] == "payload_exceeds_adapter_limit"
+
+
+def test_dead_letter_buffer_flushes_on_bytes_before_the_record_limit() -> None:
+    sink = RecordingDeadLetterSink()
+    buffer = DeadLetterBuffer(
+        sink,
+        uuid4(),
+        "store-a",
+        batch_size=100,
+        max_bytes=2048,
+        max_record_bytes=1024,
+        max_buffered_bytes=2048,
+    )
+
+    for index in range(10):
+        buffer.add_error(
+            sku=f"sku-{index}",
+            raw_payload={"sku": f"sku-{index}", "notes": "n" * 900},
+            error_code="value_error",
+            error_message="too long",
+        )
+    buffer.flush()
+
+    # Never more than the batch ceiling is handed to the sink, and fewer than batch_size
+    # records per flush: the byte budget, not the count, is the binding constraint.
+    assert all(len(batch) < 100 for batch in sink.batches)
+    assert all(
+        sum(_serialized_bytes(record.raw_payload) for record in batch) <= 2048
+        for batch in sink.batches
+    )
+    assert len(sink.records) == 10
+    # Every buffered record is bounded on its own too.
+    assert all(_serialized_bytes(record.raw_payload) <= 1024 for record in sink.records)
+
+
+def test_dead_letter_buffer_labels_hostile_values_instead_of_dropping_the_row() -> None:
+    sink = RecordingDeadLetterSink()
+    buffer = DeadLetterBuffer(sink, uuid4(), "store-a", batch_size=10)
+
+    class Opaque:
+        pass
+
+    buffer.add_error(
+        sku="sku-1",
+        raw_payload={"value": Opaque(), "nested": {1: object()}},
+        error_code="value_error",
+        error_message="not serializable",
+    )
+    buffer.flush()
+
+    # An unserializable value is labelled in place; the row and its error code survive, which
+    # keeps the rejection diagnosable instead of replacing the whole record.
+    assert len(sink.records) == 1
+    record = sink.records[0]
+    assert record.error_code == "value_error"
+    assert record.raw_payload["value"] == {"unsupported_value_type": "Opaque"}
+    assert "1" in record.raw_payload["nested"]
+
+
+def test_dead_letter_buffer_replaces_a_row_that_cannot_form_a_valid_record() -> None:
+    sink = RecordingDeadLetterSink()
+    buffer = DeadLetterBuffer(sink, uuid4(), "store-a", batch_size=10)
+
+    # An adapter handing over a blank error message cannot satisfy the record contract; the
+    # buffer keeps the evidence under a stable code instead of aborting the feed.
+    buffer.add_error(
+        sku="sku-1",
+        raw_payload={"sku": "sku-1"},
+        error_code="value_error",
+        error_message="   ",
+    )
+    buffer.flush()
+
+    assert len(sink.records) == 1
+    record = sink.records[0]
+    assert record.error_code == "dead_letter_payload_rejected"
+    assert record.raw_payload["rejected_error_code"] == "value_error"
+    assert buffer.rejected[0].original_error_code == "value_error"
+
+
+def test_dead_letter_buffer_drops_a_blank_or_unsafe_sku_but_keeps_the_record() -> None:
+    sink = RecordingDeadLetterSink()
+    buffer = DeadLetterBuffer(sink, uuid4(), "store-a", batch_size=10)
+
+    buffer.add_error(
+        sku="  ",
+        raw_payload={"sku": ""},
+        error_code="value_error",
+        error_message="blank sku",
+    )
+    buffer.flush()
+
+    assert sink.records[0].sku is None
+
+
+def test_dead_letter_buffer_rejects_invalid_byte_limits() -> None:
+    sink = RecordingDeadLetterSink()
+    with pytest.raises(ValueError, match="max_bytes"):
+        DeadLetterBuffer(sink, uuid4(), "store-a", max_bytes=0)
+    with pytest.raises(ValueError, match="max_record_bytes"):
+        DeadLetterBuffer(sink, uuid4(), "store-a", max_record_bytes=8)
+    with pytest.raises(ValueError, match="max_record_bytes must not exceed max_bytes"):
+        DeadLetterBuffer(sink, uuid4(), "store-a", max_bytes=1024, max_record_bytes=4096)
+    with pytest.raises(ValueError, match="max_buffered_bytes"):
+        DeadLetterBuffer(
+            sink, uuid4(), "store-a", max_bytes=4096, max_record_bytes=1024, max_buffered_bytes=8
+        )
+
+
+def test_csv_oversized_record_is_dead_lettered_without_retaining_it() -> None:
+    sink = RecordingDeadLetterSink()
+    oversized_cell = "x" * 200_000
+    csv_data = f'sku,title,price\nsku-huge,"{oversized_cell}",10.00\nsku-good,Tea,12.00\n'
+    adapter = SupermarketCSVAdapter(
+        StringIO(csv_data),
+        store="supermarket-a",
+        sync_run_id=uuid4(),
+        dead_letter_sink=sink,
+        max_row_bytes=8 * 1024,
+    )
+
+    items = list(adapter.fetch_stream())
+
+    # The oversized row does not abort the feed; the following good row still streams.
+    assert [item.sku for item in items] == ["sku-good"]
+    assert len(sink.records) == 1
+    record = sink.records[0]
+    assert record.error_code == "csv_record_too_large"
+    assert record.raw_payload["max_row_bytes"] == 8 * 1024
+    assert record.raw_payload["byte_length"] > 8 * 1024
+    assert record.raw_payload["truncated"] is True
+    # Only a bounded excerpt of the raw row is stored, never the whole cell.
+    assert _serialized_bytes(record.raw_payload) <= 16 * 1024
+
+
+def test_csv_oversized_record_that_trips_the_field_ceiling_is_still_classified() -> None:
+    sink = RecordingDeadLetterSink()
+    # A single unquoted 300 KiB cell exceeds the row budget as the reader consumes it.
+    csv_data = "sku,title,price\nsku-huge," + "y" * 300_000 + ",10.00\nsku-good,Tea,12.00\n"
+    adapter = SupermarketCSVAdapter(
+        StringIO(csv_data),
+        store="supermarket-a",
+        sync_run_id=uuid4(),
+        dead_letter_sink=sink,
+        max_row_bytes=4 * 1024,
+    )
+
+    items = list(adapter.fetch_stream())
+
+    assert [item.sku for item in items] == ["sku-good"]
+    assert [record.error_code for record in sink.records] == ["csv_record_too_large"]
+    assert sink.records[0].raw_payload["truncated"] is True
+
+
+def test_csv_genuine_parse_error_keeps_its_own_error_code() -> None:
+    sink = RecordingDeadLetterSink()
+    adapter = SupermarketCSVAdapter(
+        StringIO('sku,title,price\nsku-bad,"Bad"tail,10\nsku-good,Tea,12\n'),
+        store="supermarket-a",
+        sync_run_id=uuid4(),
+        dead_letter_sink=sink,
+        max_row_bytes=8 * 1024,
+    )
+
+    assert [item.sku for item in adapter.fetch_stream()] == ["sku-good"]
+    assert [record.error_code for record in sink.records] == ["csv_parse_error"]
+
+
+def test_menu_root_document_over_the_input_limit_is_rejected_with_metadata() -> None:
+    sink = RecordingDeadLetterSink()
+    huge_menu = {
+        "categories": [
+            {
+                "name": "Drinks",
+                "items": [
+                    {"id": f"item-{index}", "name": "Tea", "price": "10.00", "notes": "x" * 4000}
+                    for index in range(200)
+                ],
+            }
+        ]
+    }
+    adapter = MenuJSONAdapter(
+        huge_menu,
+        store="restaurant-a",
+        sync_run_id=uuid4(),
+        dead_letter_sink=sink,
+        max_document_bytes=16 * 1024,
+    )
+
+    with pytest.raises(AdapterFeedError, match="input limit"):
+        list(adapter.fetch_stream())
+
+    assert len(sink.records) == 1
+    record = sink.records[0]
+    assert record.error_code == "menu_document_too_large"
+    assert record.raw_payload["reason"] == "menu_document_too_large"
+    assert record.raw_payload["approximate_bytes"] > 16 * 1024
+    # The record stores a bounded description, not the oversized tree itself.
+    assert _serialized_bytes(record.raw_payload) <= 16 * 1024
+
+
+def test_menu_item_payload_is_bounded_but_keeps_error_codes() -> None:
+    sink = RecordingDeadLetterSink()
+    adapter = MenuJSONAdapter(
+        {
+            "categories": [
+                {
+                    "name": "Specials",
+                    "items": [
+                        {
+                            "id": "oversized",
+                            "name": "Broken",
+                            "price": "10.00",
+                            "blob": "z" * 200_000,
+                            # Invalid price keeps this row a validation failure.
+                            "variants": [{"id": "v1", "price": "not-a-price"}],
+                        }
+                    ],
+                }
+            ]
+        },
+        store="restaurant-a",
+        sync_run_id=uuid4(),
+        dead_letter_sink=sink,
+        max_record_bytes=4096,
+    )
+
+    list(adapter.fetch_stream())
+
+    assert sink.records, "the invalid variant must still be dead-lettered"
+    assert all(_serialized_bytes(record.raw_payload) <= 4096 for record in sink.records)
+    assert "decimal_parsing" in {record.error_code for record in sink.records}

@@ -10,7 +10,12 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from basketdiff.adapters.base import AdapterFeedError, DeadLetterSink
-from basketdiff.adapters.dead_letters import DeadLetterBuffer
+from basketdiff.adapters.dead_letters import (
+    DEFAULT_MAX_DOCUMENT_BYTES,
+    DEFAULT_MAX_PAYLOAD_BYTES,
+    DeadLetterBuffer,
+    measure_document,
+)
 from basketdiff.adapters.validation import menu_text, normalize_store_name, safe_field_name
 from basketdiff.schemas import RawPartnerItem
 from basketdiff.schemas.models import NonNegativeDecimal
@@ -33,6 +38,31 @@ class _MenuEnvelope(BaseModel):
     menu: _MenuSection | None = None
 
 
+class _DocumentTooLarge(AdapterFeedError):
+    """The menu document exceeded the configured input-size ceiling."""
+
+    def __init__(self, size: int, limit: int) -> None:
+        super().__init__(f"restaurant menu document exceeds {limit} bytes")
+        self.size = size
+        self.limit = limit
+
+
+class _BoundedTextReader:
+    """Text wrapper that refuses to read more than ``limit`` bytes from a stream."""
+
+    def __init__(self, source: TextIO, limit: int) -> None:
+        self._source = source
+        self._limit = limit
+        self._bytes = 0
+
+    def read(self, size: int = -1) -> str:
+        chunk = self._source.read(size)
+        self._bytes += len(chunk.encode("utf-8", errors="surrogatepass"))
+        if self._bytes > self._limit:
+            raise _DocumentTooLarge(self._bytes, self._limit)
+        return chunk
+
+
 class MenuJSONAdapter:
     """Traverse menu category trees and emit base items or explicit sellable variants."""
 
@@ -44,28 +74,48 @@ class MenuJSONAdapter:
         sync_run_id: UUID,
         dead_letter_sink: DeadLetterSink,
         dlq_batch_size: int = 100,
+        max_document_bytes: int = DEFAULT_MAX_DOCUMENT_BYTES,
+        max_record_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
+        max_batch_bytes: int = 256 * 1024,
     ) -> None:
         normalized_store = normalize_store_name(store)
         if not 1 <= dlq_batch_size <= 1000:
             raise ValueError("dlq_batch_size must be between 1 and 1000")
+        if not 1024 <= max_document_bytes <= 64 * 1024 * 1024:
+            raise ValueError("max_document_bytes must be between 1 KiB and 64 MiB")
         self.source = source
         self.store = normalized_store
         self.sync_run_id = sync_run_id
         self.dead_letter_sink = dead_letter_sink
         self.dlq_batch_size = dlq_batch_size
+        self.max_document_bytes = max_document_bytes
+        self.max_record_bytes = max_record_bytes
+        self.max_batch_bytes = max_batch_bytes
 
     def fetch_stream(self) -> Iterator[RawPartnerItem]:
         buffer = DeadLetterBuffer(
-            self.dead_letter_sink, self.sync_run_id, self.store, self.dlq_batch_size
+            self.dead_letter_sink,
+            self.sync_run_id,
+            self.store,
+            batch_size=self.dlq_batch_size,
+            max_bytes=self.max_batch_bytes,
+            max_record_bytes=self.max_record_bytes,
+            max_buffered_bytes=self.max_batch_bytes,
         )
         try:
             payload = self._load_payload()
+            # Applies to every source form, including an in-memory mapping whose tree the
+            # caller already built: an oversized document is refused before it is walked.
+            document_bytes = measure_document(payload)
+            if document_bytes > self.max_document_bytes:
+                raise _DocumentTooLarge(document_bytes, self.max_document_bytes)
             try:
                 envelope = _MenuEnvelope.model_validate(payload)
             except ValidationError as error:
-                raw_payload = payload if isinstance(payload, dict) else {"response": payload}
                 buffer.add_validation_errors(
-                    sku=None, raw_payload=raw_payload, errors=error.errors()
+                    sku=None,
+                    raw_payload=self._root_payload(payload),
+                    errors=error.errors(),
                 )
                 raise AdapterFeedError("restaurant menu root document is invalid") from error
 
@@ -75,7 +125,7 @@ class MenuJSONAdapter:
             if categories is None:
                 buffer.add_error(
                     sku=None,
-                    raw_payload=payload if isinstance(payload, dict) else {"response": payload},
+                    raw_payload=self._root_payload(payload),
                     error_code="menu_categories_missing",
                     error_message="menu document has no categories array",
                 )
@@ -154,18 +204,54 @@ class MenuJSONAdapter:
                 error_message="restaurant menu JSON is not valid UTF-8",
             )
             raise AdapterFeedError("restaurant menu JSON is not valid UTF-8") from error
+        except _DocumentTooLarge as error:
+            buffer.add_error(
+                sku=None,
+                raw_payload={
+                    "truncated": True,
+                    "reason": "menu_document_too_large",
+                    "approximate_bytes": error.size,
+                    "max_document_bytes": error.limit,
+                },
+                error_code="menu_document_too_large",
+                error_message=f"restaurant menu exceeds {error.limit} bytes",
+            )
+            raise AdapterFeedError(
+                f"restaurant menu exceeds the {error.limit}-byte input limit"
+            ) from error
         except OSError as error:
             raise AdapterFeedError("could not read restaurant menu JSON") from error
         finally:
             buffer.flush()
 
+    def _root_payload(self, payload: object) -> dict[str, object]:
+        """Return the root document, or a bounded description when it is too large to retain.
+
+        A menu document is the one object this adapter holds whole, so a pathological tree must
+        be rejected on its measured size rather than copied into a dead-letter record.
+        """
+        size = measure_document(payload)
+        if size > self.max_document_bytes:
+            return {
+                "truncated": True,
+                "reason": "menu_document_too_large",
+                "approximate_bytes": size,
+                "max_document_bytes": self.max_document_bytes,
+            }
+        if isinstance(payload, dict):
+            return payload
+        return {"response": payload}
+
     def _load_payload(self) -> object:
         if isinstance(self.source, Mapping):
             return self.source
         if isinstance(self.source, (str, Path)):
-            with Path(self.source).open("r", encoding="utf-8") as source:
+            path = Path(self.source)
+            if path.stat().st_size > self.max_document_bytes:
+                raise _DocumentTooLarge(path.stat().st_size, self.max_document_bytes)
+            with path.open("r", encoding="utf-8") as source:
                 return json.load(source)
-        return json.load(self.source)
+        return json.load(_BoundedTextReader(self.source, self.max_document_bytes))
 
     def _emit_item(
         self,
