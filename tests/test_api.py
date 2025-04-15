@@ -14,7 +14,7 @@ from psycopg.pq import TransactionStatus
 
 import basketdiff.api as api_module
 from basketdiff.api import app, create_app
-from basketdiff.db.analytics_models import ShrinkflationEvent, SubstituteCandidate
+from basketdiff.db.analytics_models import ProductOffer, ShrinkflationEvent, SubstituteCandidate
 from basketdiff.db.read_models import (
     FreshnessReport,
     OfferHistoryRecord,
@@ -31,6 +31,7 @@ def test_api_exposes_required_read_endpoints() -> None:
     paths = set(app.openapi()["paths"])
     assert paths == {
         "/products/{id}/history",
+        "/products/{id}/offers",
         "/alerts/shrinkflation",
         "/substitutes/{sku}",
         "/schema-gaps",
@@ -118,6 +119,22 @@ def _offer_history_record() -> OfferHistoryRecord:
         valid_from=CHANGED_AT,
         valid_to=None,
         is_current=True,
+    )
+
+
+def _product_offer() -> ProductOffer:
+    return ProductOffer(
+        rank=1,
+        store="store-b",
+        sku="sku-9",
+        product_id="product-1",
+        title="Whole Milk 1L",
+        price=Decimal("3.00"),
+        quantity=Decimal("2000"),
+        unit="ml",
+        price_per_100_base=Decimal("0.15"),
+        in_stock=True,
+        source_updated_at=CHANGED_AT,
     )
 
 
@@ -217,6 +234,47 @@ def test_product_history_missing_product_returns_404(client, monkeypatch) -> Non
 
     assert response.status_code == 404
     assert response.json() == {"detail": "product not found"}
+
+
+def test_product_offers_returns_ranked_offers(client, monkeypatch) -> None:
+    monkeypatch.setattr(
+        api_module,
+        "get_product_offers",
+        lambda _conn, _id, *, limit, offset: (_product_offer(),),
+    )
+
+    response = client.get("/products/product-1/offers", params={"limit": 10, "offset": 0})
+
+    assert response.status_code == 200
+    offer = response.json()[0]
+    assert offer["rank"] == 1
+    assert offer["store"] == "store-b"
+    assert offer["sku"] == "sku-9"
+    assert offer["product_id"] == "product-1"
+    assert Decimal(str(offer["price"])) == Decimal("3.00")
+    assert Decimal(str(offer["quantity"])) == Decimal("2000")
+    assert offer["unit"] == "ml"
+    assert Decimal(str(offer["price_per_100_base"])) == Decimal("0.15")
+    assert offer["in_stock"] is True
+
+
+def test_product_offers_missing_product_returns_404(client, monkeypatch) -> None:
+    monkeypatch.setattr(api_module, "get_product_offers", lambda *_args, **_kwargs: None)
+
+    response = client.get("/products/missing/offers")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "product not found"}
+
+
+def test_product_offers_exposes_bounded_pagination() -> None:
+    operation = app.openapi()["paths"]["/products/{id}/offers"]["get"]
+    parameters = {parameter["name"]: parameter for parameter in operation["parameters"]}
+
+    assert parameters["limit"]["schema"]["default"] == 100
+    assert parameters["limit"]["schema"]["maximum"] == 500
+    assert parameters["offset"]["schema"]["default"] == 0
+    assert parameters["offset"]["schema"]["minimum"] == 0
 
 
 def test_shrinkflation_returns_event_contract(client, monkeypatch) -> None:
@@ -332,6 +390,7 @@ def test_generic_value_error_maps_to_400_even_when_message_looks_like_absence(
         ("/products/product-1/history", {"limit": 0}),
         ("/products/product-1/history", {"limit": 501}),
         ("/products/product-1/history", {"offset": -1}),
+        ("/products/product-1/offers", {"limit": 501}),
         ("/substitutes/sku-1", {"store": "store-a", "limit": 501}),
         ("/health/freshness", {"sla_seconds": 0}),
     ],

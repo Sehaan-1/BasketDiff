@@ -28,6 +28,27 @@ class ShrinkflationEvent(BasketDiffModel):
     changed_at: datetime
 
 
+class ProductOffer(BasketDiffModel):
+    """One current cross-store offer for a canonical product, ordered by unit price."""
+
+    rank: PositiveRank
+    store: NonEmptyString
+    sku: NonEmptyString
+    product_id: NonEmptyString
+    title: NonEmptyString
+    price: NonNegativeMoney
+    quantity: PositiveDecimal
+    unit: Unit
+    price_per_100_base: NonNegativeMoney
+    in_stock: bool
+    source_updated_at: datetime | None = None
+
+
+# Aliases for callers that describe the record by its scope rather than its shape.
+CurrentProductOffer = ProductOffer
+CanonicalProductOffer = ProductOffer
+
+
 class SubstituteCandidate(BasketDiffModel):
     """One safe in-stock offer ordered by its price per 100 base units."""
 

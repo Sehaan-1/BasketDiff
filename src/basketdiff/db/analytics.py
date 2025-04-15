@@ -7,9 +7,9 @@ from typing import Any, cast
 from psycopg import Connection
 from psycopg.pq import TransactionStatus
 
-from basketdiff.db.analytics_models import ShrinkflationEvent, SubstituteCandidate
+from basketdiff.db.analytics_models import ProductOffer, ShrinkflationEvent, SubstituteCandidate
 from basketdiff.errors import SourceOfferNotFoundError, SourceOfferNotOutOfStockError
-from basketdiff.schemas.models import Unit
+from basketdiff.schemas.models import NormalizedQuantity, Unit, price_per_100_base
 
 
 def effective_unit_price_increase_percent(
@@ -90,6 +90,82 @@ def find_shrinkflation(
             )
         )
     return tuple(events)
+
+
+def get_product_offers(
+    connection: Connection[tuple[Any, ...]],
+    product_id: str,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+) -> tuple[ProductOffer, ...] | None:
+    """Return current offers for a canonical product across stores, cheapest unit price first.
+
+    Only current offers with a usable quantity can be ranked by price per 100 base units, so
+    offers without one are omitted. Results are ordered by that unit price, then store and SKU
+    for a deterministic tie-break, and paginated with a maximum page size of 500. Returns
+    ``None`` when the canonical product does not exist.
+    """
+    _require_idle(connection)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+        raise ValueError("limit must be between 1 and 500")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("offset must be a non-negative integer")
+    product = connection.execute(
+        "SELECT 1 FROM canonical_products WHERE product_id = %s",
+        (product_id,),
+    ).fetchone()
+    if product is None:
+        return None
+    rows = connection.execute(
+        """
+        SELECT store, sku, title, price, base_qty, base_unit, in_stock, source_updated_at
+        FROM store_offers_scd2
+        WHERE product_id = %s AND is_current
+          AND base_qty IS NOT NULL AND base_qty > 0 AND base_unit IS NOT NULL
+        """,
+        (product_id,),
+    ).fetchall()
+
+    ranked: list[tuple[Decimal, str, str, ProductOffer]] = []
+    for row in rows:
+        store, sku, title, price, base_qty, base_unit, in_stock, source_updated_at = row
+        unit = cast(Unit, base_unit)
+        unit_price = price_per_100_base(
+            price,
+            NormalizedQuantity(amount=base_qty, unit=unit),
+        )
+        ranked.append(
+            (
+                unit_price,
+                store,
+                sku,
+                ProductOffer(
+                    rank=1,
+                    store=store,
+                    sku=sku,
+                    product_id=product_id,
+                    title=title,
+                    price=price,
+                    quantity=base_qty,
+                    unit=unit,
+                    price_per_100_base=unit_price,
+                    in_stock=bool(in_stock),
+                    source_updated_at=source_updated_at,
+                ),
+            )
+        )
+    ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    offers: list[ProductOffer] = []
+    for index, (_, _, _, offer) in enumerate(ranked[offset : offset + limit], start=1):
+        offers.append(offer.model_copy(update={"rank": offset + index}))
+    return tuple(offers)
+
+
+# Descriptive aliases matching the ranking vocabulary used by ``rank_substitutes``.
+rank_product_offers = get_product_offers
+list_product_offers = get_product_offers
 
 
 def rank_substitutes(

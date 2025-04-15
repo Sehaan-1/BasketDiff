@@ -10,7 +10,7 @@ import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Query
 from psycopg import Connection
 
-from basketdiff.db.analytics import find_shrinkflation, rank_substitutes
+from basketdiff.db.analytics import find_shrinkflation, get_product_offers, rank_substitutes
 from basketdiff.db.connection import connect_database
 from basketdiff.db.migrations import apply_migrations
 from basketdiff.db.queries import (
@@ -61,6 +61,21 @@ def create_app() -> FastAPI:
         if history is None:
             raise HTTPException(status_code=404, detail="product not found")
         return history
+
+    @app.get("/products/{id}/offers")
+    def product_offers(
+        id: str,
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        conn: Connection[tuple[Any, ...]] = Depends(connection),
+    ) -> Any:
+        try:
+            offers = get_product_offers(conn, id, limit=limit, offset=offset)
+        except ValueError as error:
+            raise _http_error(error) from error
+        if offers is None:
+            raise HTTPException(status_code=404, detail="product not found")
+        return offers
 
     @app.get("/alerts/shrinkflation")
     def shrinkflation_alerts(

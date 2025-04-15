@@ -174,6 +174,8 @@ read-only `DATABASE_URL` for API requests. Request connections also set PostgreS
 Read endpoints are:
 
 - `GET /products/{id}/history` — bounded SCD2 history for a canonical product.
+- `GET /products/{id}/offers` — current cross-store offers for a canonical product, ranked by
+  price per 100 g/ml/count.
 - `GET /alerts/shrinkflation` — paginated shrinkflation transitions, optionally filtered by store.
 - `GET /substitutes/{sku}?store=...` — ranked same-store alternatives with optional allergen and
 dietary-tag deny-lists.
