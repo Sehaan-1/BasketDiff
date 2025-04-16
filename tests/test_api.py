@@ -23,6 +23,9 @@ from basketdiff.db.analytics_models import (
 from basketdiff.db.read_models import (
     FreshnessReport,
     OfferHistoryRecord,
+    PartnerSchemaChangeReport,
+    PartnerSchemaChanges,
+    SchemaChangeField,
     SchemaGapItem,
     SchemaGapPage,
     StoreFreshness,
@@ -41,6 +44,7 @@ def test_api_exposes_required_read_endpoints() -> None:
         "/alerts/price-changes",
         "/substitutes/{sku}",
         "/schema-gaps",
+        "/schema-gaps/report",
         "/health/freshness",
     }
     assert all(app.openapi()["paths"][path]["get"]["responses"] for path in paths)
@@ -404,6 +408,59 @@ def test_schema_gaps_returns_page_contract(client, monkeypatch) -> None:
     assert page["limit"] == 100
     assert page["items"][0]["field_path"] == "attributes.brand"
     assert page["items"][0]["sample_value"] == "Acme"
+
+
+def test_schema_gap_report_returns_grouped_contract(client, monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_report(_conn, **kwargs):
+        captured.update(kwargs)
+        return PartnerSchemaChangeReport(
+            generated_at=CHANGED_AT,
+            since=CHANGED_AT,
+            total_fields=1,
+            total_stores=1,
+            total_seen_count=3,
+            partners=(
+                PartnerSchemaChanges(
+                    store="store-a",
+                    field_count=1,
+                    total_seen_count=3,
+                    fields=(
+                        SchemaChangeField(
+                            store="store-a",
+                            field_path="attributes.loyalty_price",
+                            inferred_type="number",
+                            sample_value=1.25,
+                            seen_count=3,
+                            first_seen_at=CHANGED_AT,
+                            last_seen_at=CHANGED_AT,
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(api_module, "get_schema_change_report", fake_report)
+
+    response = client.get(
+        "/schema-gaps/report",
+        params={"store": "store-a", "since": "2026-01-01T00:00:00+00:00", "limit": 10},
+    )
+
+    assert response.status_code == 200
+    report = response.json()
+    assert report["total_fields"] == 1
+    assert report["total_stores"] == 1
+    assert report["total_seen_count"] == 3
+    field = report["partners"][0]["fields"][0]
+    assert report["partners"][0]["store"] == "store-a"
+    assert field["field_path"] == "attributes.loyalty_price"
+    assert field["inferred_type"] == "number"
+    assert Decimal(str(field["sample_value"])) == Decimal("1.25")
+    assert captured["store"] == "store-a"
+    assert captured["limit"] == 10
+    assert captured["since"] == datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def test_freshness_returns_report_contract(client, monkeypatch) -> None:

@@ -182,6 +182,10 @@ Read endpoints are:
 - `GET /substitutes/{sku}?store=...` — ranked same-store alternatives with optional allergen and
 dietary-tag deny-lists.
 - `GET /schema-gaps` — paginated unmapped-field observations.
+- `GET /schema-gaps/report` — concise partner schema-change report: newly seen fields
+  (optionally only those first seen at/after `since`) grouped by store, each with its inferred
+  type, a sample value, and seen/first-seen/last-seen timestamps; totals cover all matching
+  fields even when `limit` truncates the listing.
 - `GET /health/freshness?sla_seconds=...` — per-store clean-snapshot timestamp, age, stale flag,
 and aggregate health, plus a per-store integration scorecard for the latest run (by run order):
 run id/status, accepted count (the run's staged offers from `quality_metrics.incoming_sku_count`,
@@ -192,7 +196,9 @@ The Typer commands are `basketdiff sync --store <store> --csv <path>`,
 `basketdiff approve --run-id <uuid>`, `basketdiff replay-dlq --run-id <uuid>`,
 `basketdiff dlq-inspect --run-id <uuid>`,
 `basketdiff dlq-replay-corrected --run-id <uuid> --corrections <file> --corrected-by <operator> --reason <text> [--dry-run]`, and
-`basketdiff freshness-check --sla-seconds <seconds>`. Replay reads pending DLQ payloads in stable
+`basketdiff freshness-check --sla-seconds <seconds>`, and
+`basketdiff schema-report [--store <store>] [--since <_iso8601>] [--limit <n>] [--format json|markdown]`
+(newly seen partner fields by store, with inferred types and examples). Replay reads pending DLQ payloads in stable
 
 Before syncing a partner feed, preflight it with
 `basketdiff validate-feed --store <store> --csv <path> [--max-samples <n>]`. This streams the CSV

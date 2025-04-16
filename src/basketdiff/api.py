@@ -4,6 +4,7 @@
 import os
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any
 
 import psycopg
@@ -22,6 +23,7 @@ from basketdiff.db.queries import (
     DEFAULT_FRESHNESS_SLA_SECONDS,
     get_freshness_report,
     get_product_history,
+    get_schema_change_report,
     get_schema_gaps,
 )
 from basketdiff.errors import BasketDiffError
@@ -145,6 +147,18 @@ def create_app() -> FastAPI:
     ) -> Any:
         try:
             return get_schema_gaps(conn, store=store, limit=limit, offset=offset)
+        except ValueError as error:
+            raise _http_error(error) from error
+
+    @app.get("/schema-gaps/report")
+    def schema_gap_report(
+        store: str | None = None,
+        since: datetime | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+        conn: Connection[tuple[Any, ...]] = Depends(connection),
+    ) -> Any:
+        try:
+            return get_schema_change_report(conn, store=store, since=since, limit=limit)
         except ValueError as error:
             raise _http_error(error) from error
 

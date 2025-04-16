@@ -3,6 +3,7 @@
 import json
 import logging
 import sys
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
@@ -23,12 +24,17 @@ from basketdiff.db.dlq_correction import (
     replay_corrected_dead_letters,
 )
 from basketdiff.db.migrations import apply_migrations
-from basketdiff.db.queries import DEFAULT_FRESHNESS_SLA_SECONDS, get_freshness_report
+from basketdiff.db.queries import (
+    DEFAULT_FRESHNESS_SLA_SECONDS,
+    get_freshness_report,
+    get_schema_change_report,
+)
 from basketdiff.db.replay import replay_dead_letters
 from basketdiff.db.repository import CatalogRepository, IngestionResult
 from basketdiff.db.schema_gaps import find_schema_gaps
 from basketdiff.feed_validation import DEFAULT_MAX_SAMPLES, MAX_SAMPLES, validate_csv_feed
 from basketdiff.resolution.resolver import EntityResolver
+from basketdiff.schema_report import render_schema_change_report_markdown
 from basketdiff.schemas.models import (
     NormalizedQuantity,
     RawPartnerItem,
@@ -311,6 +317,37 @@ def freshness_check(
     typer.echo(json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True))
     if not report.healthy:
         raise typer.Exit(code=1)
+
+
+@app.command("schema-report")
+def schema_report(
+    store: Annotated[str | None, typer.Option("--store", help="Only this partner/store")] = None,
+    since: Annotated[
+        str | None,
+        typer.Option("--since", help="ISO 8601 datetime; only fields first seen at/after it"),
+    ] = None,
+    limit: Annotated[int, typer.Option("--limit", min=1, max=500)] = 100,
+    output_format: Annotated[str, typer.Option("--format", help="'json' or 'markdown'")] = "json",
+) -> None:
+    """Report newly seen partner fields with inferred types and examples, by store."""
+    if output_format not in ("json", "markdown"):
+        _report_error(ValueError("--format must be 'json' or 'markdown'"))
+    since_dt: datetime | None = None
+    if since is not None:
+        try:
+            since_dt = datetime.fromisoformat(since.replace("Z", "+00:00"))
+        except ValueError:
+            _report_error(ValueError(f"--since must be an ISO 8601 datetime, got {since!r}"))
+    try:
+        with connect_database() as connection:
+            apply_migrations(connection)
+            report = get_schema_change_report(connection, store=store, since=since_dt, limit=limit)
+    except (ValueError, psycopg.Error) as error:
+        _report_error(error)
+    if output_format == "markdown":
+        typer.echo(render_schema_change_report_markdown(report), nl=False)
+    else:
+        typer.echo(json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True))
 
 
 def main(argv: list[str] | None = None) -> int:

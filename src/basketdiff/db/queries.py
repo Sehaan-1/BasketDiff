@@ -10,6 +10,9 @@ from psycopg.pq import TransactionStatus
 from basketdiff.db.read_models import (
     FreshnessReport,
     OfferHistoryRecord,
+    PartnerSchemaChangeReport,
+    PartnerSchemaChanges,
+    SchemaChangeField,
     SchemaGapItem,
     SchemaGapPage,
     StoreFreshness,
@@ -128,6 +131,103 @@ def get_schema_gaps(
         total=total,
         limit=limit,
         offset=offset,
+    )
+
+
+def get_schema_change_report(
+    connection: Connection[tuple[Any, ...]],
+    *,
+    store: str | None = None,
+    since: datetime | None = None,
+    limit: int = 100,
+    generated_at: datetime | None = None,
+) -> PartnerSchemaChangeReport:
+    """Return newly seen schema-gap fields grouped by partner/store.
+
+    ``since`` filters on ``first_seen_at`` (fields first observed at or after
+    that instant); a naive ``since`` is interpreted as UTC. Fields are
+    newest-first within each partner, partners are ordered by store, and
+    ``limit`` bounds the number of fields returned (``truncated`` reports
+    whether the matching total exceeds it).
+    """
+    _require_idle(connection)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+        raise ValueError("limit must be between 1 and 500")
+    if store is not None and (not isinstance(store, str) or not store.strip()):
+        raise ValueError("store must be a non-empty string when provided")
+    normalized_store = store.strip() if store is not None else None
+    normalized_since = None
+    if since is not None:
+        if not isinstance(since, datetime):
+            raise ValueError("since must be a datetime when provided")
+        normalized_since = (
+            since
+            if since.tzinfo is not None and since.utcoffset() is not None
+            else since.replace(tzinfo=UTC)
+        )
+        normalized_since = normalized_since.astimezone(UTC)
+    as_of = generated_at or datetime.now(UTC)
+    if as_of.tzinfo is None or as_of.utcoffset() is None:
+        raise ValueError("generated_at must be timezone-aware")
+    as_of = as_of.astimezone(UTC)
+
+    totals = connection.execute(
+        """
+        SELECT count(*)::bigint, count(DISTINCT store)::bigint,
+               COALESCE(sum(seen_count), 0)::bigint
+        FROM schema_gaps
+        WHERE (%s::text IS NULL OR store = %s)
+          AND (%s::timestamptz IS NULL OR first_seen_at >= %s)
+        """,
+        (normalized_store, normalized_store, normalized_since, normalized_since),
+    ).fetchone()
+    if totals is None:
+        raise RuntimeError("schema-change totals query returned no row")
+    total_fields, total_stores, total_seen = (int(totals[0]), int(totals[1]), int(totals[2]))
+
+    rows = connection.execute(
+        """
+        SELECT store, field_path, inferred_type, sample_value, seen_count,
+               first_seen_at, last_seen_at
+        FROM schema_gaps
+        WHERE (%s::text IS NULL OR store = %s)
+          AND (%s::timestamptz IS NULL OR first_seen_at >= %s)
+        ORDER BY first_seen_at DESC, store, field_path, inferred_type
+        LIMIT %s
+        """,
+        (normalized_store, normalized_store, normalized_since, normalized_since, limit),
+    ).fetchall()
+
+    fields_by_store: dict[str, list[SchemaChangeField]] = {}
+    for row in rows:
+        field = SchemaChangeField(
+            store=row[0],
+            field_path=row[1],
+            inferred_type=row[2],
+            sample_value=row[3],
+            seen_count=int(row[4]),
+            first_seen_at=row[5],
+            last_seen_at=row[6],
+        )
+        fields_by_store.setdefault(field.store, []).append(field)
+
+    partners = tuple(
+        PartnerSchemaChanges(
+            store=store_name,
+            fields=tuple(fields),
+            field_count=len(fields),
+            total_seen_count=sum(field.seen_count for field in fields),
+        )
+        for store_name, fields in sorted(fields_by_store.items())
+    )
+    return PartnerSchemaChangeReport(
+        generated_at=as_of,
+        since=normalized_since,
+        total_fields=total_fields,
+        total_stores=total_stores,
+        total_seen_count=total_seen,
+        truncated=total_fields > len(rows),
+        partners=partners,
     )
 
 

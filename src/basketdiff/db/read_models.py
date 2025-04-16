@@ -47,6 +47,39 @@ class SchemaGapPage(BasketDiffModel):
     offset: NonNegativeInt
 
 
+class SchemaChangeField(BasketDiffModel):
+    """One newly seen unmapped field sent by a partner/store."""
+
+    store: NonEmptyString
+    field_path: NonEmptyString
+    inferred_type: str
+    sample_value: object
+    seen_count: PositiveInt
+    first_seen_at: datetime
+    last_seen_at: datetime
+
+
+class PartnerSchemaChanges(BasketDiffModel):
+    """Schema-change fields grouped by the partner/store that sent them."""
+
+    store: NonEmptyString
+    fields: tuple[SchemaChangeField, ...] = ()
+    field_count: NonNegativeInt = 0
+    total_seen_count: NonNegativeInt = 0
+
+
+class PartnerSchemaChangeReport(BasketDiffModel):
+    """Concise report of schema-gap observations, grouped by partner/store."""
+
+    generated_at: datetime
+    since: datetime | None = None
+    total_fields: NonNegativeInt = 0
+    total_stores: NonNegativeInt = 0
+    total_seen_count: NonNegativeInt = 0
+    truncated: bool = False
+    partners: tuple[PartnerSchemaChanges, ...] = ()
+
+
 class StoreFreshness(BasketDiffModel):
     store: NonEmptyString
     last_clean_sync: datetime | None
