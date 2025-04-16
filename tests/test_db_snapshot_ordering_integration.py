@@ -49,7 +49,7 @@ def database() -> Iterator[DatabaseFixture]:
         connection.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public")
         connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
         connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
-        assert apply_migrations(connection)[-2] == "0006_sync_run_ordering.sql"
+        assert apply_migrations(connection)[-1] == "0008_dlq_corrections.sql"
         yield DatabaseFixture(connection, schema)
         connection.execute("SET search_path TO public")
         connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))

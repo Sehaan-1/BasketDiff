@@ -16,6 +16,12 @@ from pydantic import ValidationError
 from basketdiff.adapters.base import AdapterFeedError
 from basketdiff.adapters.csv import SupermarketCSVAdapter
 from basketdiff.db.connection import connect_database
+from basketdiff.db.dlq_correction import (
+    list_dead_letters,
+    load_corrections_file,
+    plan_corrected_replay,
+    replay_corrected_dead_letters,
+)
 from basketdiff.db.migrations import apply_migrations
 from basketdiff.db.queries import DEFAULT_FRESHNESS_SLA_SECONDS, get_freshness_report
 from basketdiff.db.replay import replay_dead_letters
@@ -189,6 +195,105 @@ def replay_dlq(
     typer.echo(
         f"Replay {replay_id}: {result.new_offers} new, {result.changed_offers} changed, "
         f"{result.unchanged_offers} unchanged."
+    )
+
+
+@app.command("dlq-inspect")
+def dlq_inspect(
+    run_id: Annotated[UUID, typer.Option("--run-id", help="Original sync run UUID")],
+    limit: Annotated[
+        int, typer.Option("--limit", min=1, max=1000, help="Max records to print")
+    ] = 100,
+    include_replayed: Annotated[
+        bool, typer.Option("--include-replayed", help="Also show already-replayed rows")
+    ] = False,
+) -> None:
+    """Print rejected records for a run as JSON, ready to edit into a corrections file.
+
+    Pending rows only by default. Edit a row's ``raw_payload``, save the output to
+    a file, and pass it to ``dlq-replay-corrected`` -- no manual database edits.
+    """
+    try:
+        with connect_database() as connection:
+            apply_migrations(connection)
+            records = list_dead_letters(
+                connection, run_id, pending_only=not include_replayed, limit=limit
+            )
+    except (ValueError, psycopg.Error) as error:
+        _report_error(error)
+    typer.echo(
+        json.dumps(
+            [record.model_dump(mode="json") for record in records],
+            indent=2,
+            sort_keys=True,
+        )
+    )
+
+
+@app.command("dlq-replay-corrected")
+def dlq_replay_corrected(
+    run_id: Annotated[UUID, typer.Option("--run-id", help="Original sync run UUID")],
+    corrections_path: Annotated[
+        Path,
+        typer.Option(
+            "--corrections",
+            exists=True,
+            dir_okay=False,
+            help="JSON/JSONL file of corrected payloads keyed by DLQ id",
+        ),
+    ],
+    corrected_by: Annotated[
+        str, typer.Option("--corrected-by", help="Operator recording the correction")
+    ],
+    reason: Annotated[str, typer.Option("--reason", help="Why the partner payload was wrong")],
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Validate the file and rows; write nothing"),
+    ] = False,
+) -> None:
+    """Replay corrected DLQ payloads from a file, leaving uncorrected rows pending.
+
+    The corrected payload, operator, reason, and file hash are stored on each DLQ
+    row in the replay transaction; the original payload is preserved. ``--dry-run``
+    validates the whole file first and reports what would be replayed.
+    """
+    try:
+        corrections, sha256 = load_corrections_file(corrections_path)
+        with connect_database() as connection:
+            apply_migrations(connection)
+            if dry_run:
+                plan = plan_corrected_replay(connection, run_id, corrections)
+                typer.echo(
+                    json.dumps(
+                        {
+                            "dry_run": True,
+                            "source_run_id": str(run_id),
+                            "corrections_file_sha256": sha256,
+                            "would_replay": [
+                                {"dlq_id": dlq_id, "sku": item.sku}
+                                for dlq_id, item, _ in plan.items
+                            ],
+                            "pending_remaining": plan.pending_remaining,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+                return
+            replay_id, result, plan = replay_corrected_dead_letters(
+                connection,
+                run_id,
+                corrections,
+                corrected_by=corrected_by,
+                correction_reason=reason,
+                corrections_sha256=sha256,
+            )
+    except (OSError, ValueError, psycopg.Error, ValidationError) as error:
+        _report_error(error)
+    typer.echo(
+        f"Replay {replay_id}: {result.new_offers} new, {result.changed_offers} changed, "
+        f"{result.unchanged_offers} unchanged; corrected {len(plan.items)} DLQ record(s), "
+        f"{plan.pending_remaining} still pending."
     )
 
 

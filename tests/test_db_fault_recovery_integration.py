@@ -15,6 +15,11 @@ from psycopg.types.json import Jsonb
 from pydantic import ValidationError
 
 from basketdiff.adapters.csv import SupermarketCSVAdapter
+from basketdiff.db.dlq_correction import (
+    list_dead_letters,
+    plan_corrected_replay,
+    replay_corrected_dead_letters,
+)
 from basketdiff.db.migrations import apply_migrations
 from basketdiff.db.replay import replay_dead_letters
 from basketdiff.db.repository import CatalogRepository
@@ -38,7 +43,7 @@ def database() -> Iterator[Database]:
         connection.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public")
         connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
         connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
-        assert len(apply_migrations(connection)) == 7
+        assert len(apply_migrations(connection)) == 8
         yield Database(connection)
         connection.execute("SET search_path TO public")
         connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
@@ -410,3 +415,103 @@ def test_corrected_dlq_replays_once_and_records_run_link(database: Database) -> 
     ).fetchone() == (replay_run, True)
     with pytest.raises(ValueError, match="no pending dead-letter"):
         replay_dead_letters(database.connection, source_run)
+
+
+def test_corrected_file_replay_preserves_original_and_leaves_rest_pending(
+    database: Database,
+) -> None:
+    source_run = database.repository.create_sync_run("fault-recovery-store")
+    database.repository.write_many(
+        [
+            DeadLetterRecord(
+                sync_run_id=source_run,
+                store="fault-recovery-store",
+                sku="sku-fixed",
+                raw_payload={"sku": "sku-fixed", "price": "12.00"},
+                error_code="validation_error",
+                error_message="original payload missing title",
+            ),
+            DeadLetterRecord(
+                sync_run_id=source_run,
+                store="fault-recovery-store",
+                sku="sku-left",
+                raw_payload={"sku": "sku-left", "price": "3.00"},
+                error_code="validation_error",
+                error_message="still waiting on the partner",
+            ),
+        ]
+    )
+    database.repository.fail_sync_run(source_run, ValueError("source feed finished with DLQ rows"))
+    pending = list_dead_letters(database.connection, source_run)
+    fixed_id, left_id = pending[0].id, pending[1].id
+    assert pending[0].raw_payload == {"sku": "sku-fixed", "price": "12.00"}
+
+    corrected = {
+        "sku": "sku-fixed",
+        "title": "Repaired Product",
+        "price": "12.00",
+        "quantity_text": "500 g",
+    }
+    # A correction for an unknown/already-replayed id fails before anything is written.
+    with pytest.raises(ValueError, match="not pending"):
+        replay_corrected_dead_letters(
+            database.connection,
+            source_run,
+            {fixed_id + 1000: corrected},
+            corrected_by="operator@example.com",
+            correction_reason="partner omitted title",
+            corrections_sha256="deadbeef",
+        )
+
+    plan = plan_corrected_replay(database.connection, source_run, {fixed_id: corrected})
+    assert [item.sku for _, item, _ in plan.items] == ["sku-fixed"]
+    assert plan.pending_remaining == 1
+    assert database.connection.execute(
+        "SELECT count(*) FROM dlq_items WHERE sync_run_id = %s AND corrected_payload IS NOT NULL",
+        (source_run,),
+    ).fetchone() == (0,)
+
+    replay_run, result, applied_plan = replay_corrected_dead_letters(
+        database.connection,
+        source_run,
+        {fixed_id: corrected},
+        corrected_by="operator@example.com",
+        correction_reason="partner omitted title",
+        corrections_sha256="deadbeef",
+    )
+    assert result.new_offers == 1
+    assert applied_plan.pending_remaining == 1
+    row = database.connection.execute(
+        """
+        SELECT raw_payload, corrected_payload, corrected_by, correction_reason,
+               correction_file_sha256, corrected_at IS NOT NULL,
+               replayed_at IS NOT NULL, replay_run_id
+        FROM dlq_items WHERE id = %s
+        """,
+        (fixed_id,),
+    ).fetchone()
+    # Original payload preserved; the correction audit trail sits alongside it.
+    assert row == (
+        {"sku": "sku-fixed", "price": "12.00"},
+        corrected,
+        "operator@example.com",
+        "partner omitted title",
+        "deadbeef",
+        True,
+        True,
+        replay_run,
+    )
+    assert database.connection.execute(
+        "SELECT replayed_at, corrected_payload FROM dlq_items WHERE id = %s", (left_id,)
+    ).fetchone() == (None, None)
+
+    # The same correction cannot be applied twice.
+    with pytest.raises(ValueError, match="not pending"):
+        replay_corrected_dead_letters(
+            database.connection,
+            source_run,
+            {fixed_id: corrected},
+            corrected_by="operator@example.com",
+            correction_reason="partner omitted title",
+            corrections_sha256="deadbeef",
+        )

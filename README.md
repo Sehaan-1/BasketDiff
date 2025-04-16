@@ -189,7 +189,9 @@ falling back to applied new+changed+unchanged), rejected count (that run's DLQ r
 quarantine reason(s), and schema-gap count. Stores without a clean sync are stale.
 
 The Typer commands are `basketdiff sync --store <store> --csv <path>`,
-`basketdiff approve --run-id <uuid>`, `basketdiff replay-dlq --run-id <uuid>`, and
+`basketdiff approve --run-id <uuid>`, `basketdiff replay-dlq --run-id <uuid>`,
+`basketdiff dlq-inspect --run-id <uuid>`,
+`basketdiff dlq-replay-corrected --run-id <uuid> --corrections <file> --corrected-by <operator> --reason <text> [--dry-run]`, and
 `basketdiff freshness-check --sla-seconds <seconds>`. Replay reads pending DLQ payloads in stable
 
 Before syncing a partner feed, preflight it with
@@ -201,6 +203,18 @@ absent from the header, and a bounded sample of rejected rows; it exits 1 when t
 clean, so a bad feed can be rejected in CI or by an operator before it reaches production.
 ID order; after repairing a payload, rerunning the command creates a linked replay run and marks
 only successfully replayed DLQ rows complete.
+
+To repair a rejected partner payload without editing the database by hand, inspect the run's
+pending DLQ rows as JSON (`basketdiff dlq-inspect --run-id <uuid>`), edit each row's
+`raw_payload`, and save the output (or JSONL entries of
+`{"dlq_id": <id>, "payload": {...}}`) to a corrections file. Preview with
+`basketdiff dlq-replay-corrected --run-id <uuid> --corrections <file> --corrected-by <operator> --reason <text> --dry-run`,
+then drop `--dry-run` to replay. Every correction is validated against the pending rows before
+anything is written — unknown, already-replayed, duplicate, wrong-store, or truncated payloads
+abort the whole file — and only the corrected subset is replayed, leaving the rest pending. The
+original `raw_payload` is never overwritten: the corrected payload, operator, reason, corrections
+file SHA-256, and timestamp are stored on the DLQ row in the same transaction as the replay run,
+which is linked back through `replay_run_id`.
 
 ## Measured results (local reference run)
 
