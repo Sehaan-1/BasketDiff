@@ -188,6 +188,14 @@ and aggregate health. Stores without a clean sync are stale.
 The Typer commands are `basketdiff sync --store <store> --csv <path>`,
 `basketdiff approve --run-id <uuid>`, `basketdiff replay-dlq --run-id <uuid>`, and
 `basketdiff freshness-check --sla-seconds <seconds>`. Replay reads pending DLQ payloads in stable
+
+Before syncing a partner feed, preflight it with
+`basketdiff validate-feed --store <store> --csv <path> [--max-samples <n>]`. This streams the CSV
+through the same row contracts as `sync` (required sku/title/price, GTIN checksum, quantity
+parsing, duplicate SKUs) but never contacts the database or changes the catalog. It prints a JSON
+report with valid and rejected row counts, per-field missing-field counts, any required columns
+absent from the header, and a bounded sample of rejected rows; it exits 1 when the feed is not
+clean, so a bad feed can be rejected in CI or by an operator before it reaches production.
 ID order; after repairing a payload, rerunning the command creates a linked replay run and marks
 only successfully replayed DLQ rows complete.
 

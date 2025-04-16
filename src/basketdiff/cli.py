@@ -21,6 +21,7 @@ from basketdiff.db.queries import DEFAULT_FRESHNESS_SLA_SECONDS, get_freshness_r
 from basketdiff.db.replay import replay_dead_letters
 from basketdiff.db.repository import CatalogRepository, IngestionResult
 from basketdiff.db.schema_gaps import find_schema_gaps
+from basketdiff.feed_validation import DEFAULT_MAX_SAMPLES, MAX_SAMPLES, validate_csv_feed
 from basketdiff.resolution.resolver import EntityResolver
 from basketdiff.schemas.models import (
     NormalizedQuantity,
@@ -141,6 +142,37 @@ def sync(
     if result.quarantined:
         typer.echo("Quarantined: " + ", ".join(result.quarantine_reasons), err=True)
         raise typer.Exit(code=3)
+
+
+@app.command("validate-feed")
+def validate_feed(
+    store: Annotated[str, typer.Option("--store", help="Source store identifier")],
+    csv_path: Annotated[Path, typer.Option("--csv", exists=True, dir_okay=False)],
+    max_samples: Annotated[
+        int,
+        typer.Option(
+            "--max-samples",
+            min=0,
+            max=MAX_SAMPLES,
+            help="Rejected rows to include in the report",
+        ),
+    ] = DEFAULT_MAX_SAMPLES,
+) -> None:
+    """Check a retailer CSV feed without changing the catalog.
+
+    Streams the feed through the same row contracts as ``sync`` and reports
+    valid/rejected rows, missing required fields, absent required columns,
+    and a bounded sample of errors as JSON. No database is contacted, so a
+    bad partner feed can be rejected before it reaches production. Exits 1
+    when the feed is not clean.
+    """
+    try:
+        report = validate_csv_feed(store, csv_path, max_samples=max_samples)
+    except (OSError, ValueError) as error:
+        _report_error(error)
+    typer.echo(json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True))
+    if not report.valid:
+        raise typer.Exit(code=1)
 
 
 @app.command("replay-dlq")
