@@ -177,6 +177,8 @@ Read endpoints are:
 - `GET /products/{id}/offers` — current cross-store offers for a canonical product, ranked by
   price per 100 g/ml/count.
 - `GET /alerts/shrinkflation` — paginated shrinkflation transitions, optionally filtered by store.
+- `GET /alerts/price-changes` — recent SCD2 price increases and drops, most recent first,
+  optionally filtered by store, direction (`increase`/`decrease`), and age in days.
 - `GET /substitutes/{sku}?store=...` — ranked same-store alternatives with optional allergen and
 dietary-tag deny-lists.
 - `GET /schema-gaps` — paginated unmapped-field observations.

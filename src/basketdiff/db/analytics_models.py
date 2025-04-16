@@ -2,9 +2,9 @@
 
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from basketdiff.schemas.models import BasketDiffModel, NonEmptyString, PositiveDecimal, Unit
 
@@ -26,6 +26,43 @@ class ShrinkflationEvent(BasketDiffModel):
     current_price: NonNegativeMoney
     effective_unit_price_increase_pct: PositivePercent
     changed_at: datetime
+
+
+PriceDirection = Literal["increase", "decrease"]
+
+
+class PriceChangeEvent(BasketDiffModel):
+    """One same-SKU SCD2 transition where the total price rose or fell."""
+
+    store: NonEmptyString
+    sku: NonEmptyString
+    product_id: str | None
+    title: NonEmptyString | None = None
+    previous_price: NonNegativeMoney
+    current_price: NonNegativeMoney
+    price_change: Decimal | None = None
+    price_change_pct: Decimal | None = None
+    direction: PriceDirection | None = None
+    previous_quantity: PositiveDecimal | None = None
+    current_quantity: PositiveDecimal | None = None
+    unit: Unit | None = None
+    changed_at: datetime
+
+    @model_validator(mode="after")
+    def _derive_change_fields(self) -> Self:
+        change = self.current_price - self.previous_price
+        if self.price_change is None:
+            self.price_change = change
+        if self.price_change_pct is None and self.previous_price > 0:
+            self.price_change_pct = change / self.previous_price * Decimal("100")
+        if self.direction is None and change != 0:
+            self.direction = "increase" if change > 0 else "decrease"
+        return self
+
+
+# Aliases for callers that describe the record by its scope rather than its shape.
+RecentPriceChange = PriceChangeEvent
+PriceChangeAlert = PriceChangeEvent
 
 
 class ProductOffer(BasketDiffModel):

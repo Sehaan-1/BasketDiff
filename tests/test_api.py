@@ -14,7 +14,12 @@ from psycopg.pq import TransactionStatus
 
 import basketdiff.api as api_module
 from basketdiff.api import app, create_app
-from basketdiff.db.analytics_models import ProductOffer, ShrinkflationEvent, SubstituteCandidate
+from basketdiff.db.analytics_models import (
+    PriceChangeEvent,
+    ProductOffer,
+    ShrinkflationEvent,
+    SubstituteCandidate,
+)
 from basketdiff.db.read_models import (
     FreshnessReport,
     OfferHistoryRecord,
@@ -33,6 +38,7 @@ def test_api_exposes_required_read_endpoints() -> None:
         "/products/{id}/history",
         "/products/{id}/offers",
         "/alerts/shrinkflation",
+        "/alerts/price-changes",
         "/substitutes/{sku}",
         "/schema-gaps",
         "/health/freshness",
@@ -149,6 +155,24 @@ def _shrinkflation_event() -> ShrinkflationEvent:
         previous_price=Decimal("2.00"),
         current_price=Decimal("2.00"),
         effective_unit_price_increase_pct=Decimal("11.11"),
+        changed_at=CHANGED_AT,
+    )
+
+
+def _price_change_event() -> PriceChangeEvent:
+    return PriceChangeEvent(
+        store="store-a",
+        sku="sku-1",
+        product_id="product-1",
+        title="Whole Milk 1L",
+        previous_price=Decimal("2.00"),
+        current_price=Decimal("2.50"),
+        price_change=Decimal("0.50"),
+        price_change_pct=Decimal("25"),
+        direction="increase",
+        previous_quantity=Decimal("1000"),
+        current_quantity=Decimal("1000"),
+        unit="ml",
         changed_at=CHANGED_AT,
     )
 
@@ -294,6 +318,45 @@ def test_shrinkflation_returns_event_contract(client, monkeypatch) -> None:
     assert event["changed_at"].startswith("2026-01-02T08:30:00")
 
 
+def test_price_changes_returns_event_contract(client, monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_find_price_changes(_conn, **kwargs):
+        captured.update(kwargs)
+        return (_price_change_event(),)
+
+    monkeypatch.setattr(api_module, "find_price_changes", fake_find_price_changes)
+
+    response = client.get(
+        "/alerts/price-changes",
+        params={"store": "store-a", "direction": "increase", "days": 7},
+    )
+
+    assert response.status_code == 200
+    event = response.json()[0]
+    assert event["sku"] == "sku-1"
+    assert event["direction"] == "increase"
+    assert Decimal(str(event["previous_price"])) == Decimal("2.00")
+    assert Decimal(str(event["current_price"])) == Decimal("2.50")
+    assert Decimal(str(event["price_change"])) == Decimal("0.50")
+    assert Decimal(str(event["price_change_pct"])) == Decimal("25")
+    assert event["changed_at"].startswith("2026-01-02T08:30:00")
+    assert captured["direction"] == "increase"
+    assert captured["days"] == 7
+
+
+def test_price_changes_invalid_direction_maps_to_400(client, monkeypatch) -> None:
+    def raise_invalid(*_args, **_kwargs):
+        raise ValueError("direction must be 'increase' or 'decrease' when provided")
+
+    monkeypatch.setattr(api_module, "find_price_changes", raise_invalid)
+
+    response = client.get("/alerts/price-changes", params={"direction": "sideways"})
+
+    assert response.status_code == 400
+    assert "direction" in response.json()["detail"]
+
+
 def test_substitutes_returns_ranked_candidates(client, monkeypatch) -> None:
     monkeypatch.setattr(
         api_module,
@@ -391,6 +454,7 @@ def test_generic_value_error_maps_to_400_even_when_message_looks_like_absence(
         ("/products/product-1/history", {"limit": 501}),
         ("/products/product-1/history", {"offset": -1}),
         ("/products/product-1/offers", {"limit": 501}),
+        ("/alerts/price-changes", {"days": 0}),
         ("/substitutes/sku-1", {"store": "store-a", "limit": 501}),
         ("/health/freshness", {"sla_seconds": 0}),
     ],

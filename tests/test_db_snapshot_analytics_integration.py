@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from basketdiff.db import (
     CatalogRepository,
     apply_migrations,
+    find_price_changes,
     find_shrinkflation,
     rank_substitutes,
 )
@@ -213,6 +214,49 @@ def test_shrinkflation_query_reports_exact_decimal_unit_price_increase(
     assert event.previous_quantity == Decimal("500")
     assert event.current_quantity == Decimal("425")
     assert event.effective_unit_price_increase_pct.quantize(Decimal("0.1")) == Decimal("17.6")
+
+
+def test_price_change_query_reports_increases_and_drops(database: DatabaseFixture) -> None:
+    def offer(sku: str, price: str, *, title: str = "Chips") -> StoreOffer:
+        return StoreOffer(
+            store="store-a",
+            sku=sku,
+            title=title,
+            price=Decimal(price),
+            quantity=normalize_quantity("500 g"),
+        )
+
+    first = database.repository.create_sync_run("store-a")
+    database.repository.ingest_batch(
+        first,
+        [offer("up", "100"), offer("down", "50"), offer("flat", "10")],
+    )
+    second = database.repository.create_sync_run("store-a")
+    database.repository.ingest_batch(
+        second,
+        [
+            offer("up", "110"),
+            offer("down", "40"),
+            offer("flat", "10", title="Chips (new listing)"),
+        ],
+    )
+
+    events = find_price_changes(database.connection, store="store-a")
+    assert {event.sku for event in events} == {"up", "down"}
+
+    increase = next(event for event in events if event.sku == "up")
+    assert increase.direction == "increase"
+    assert increase.previous_price == Decimal("100")
+    assert increase.current_price == Decimal("110")
+    assert increase.price_change == Decimal("10")
+    assert increase.price_change_pct == Decimal("10")
+
+    decrease = next(event for event in events if event.sku == "down")
+    assert decrease.direction == "decrease"
+    assert decrease.price_change_pct == Decimal("-20")
+
+    drops_only = find_price_changes(database.connection, store="store-a", direction="decrease")
+    assert [event.sku for event in drops_only] == ["down"]
 
 
 def test_substitute_ranker_fails_closed_on_excluded_and_unknown_tags(

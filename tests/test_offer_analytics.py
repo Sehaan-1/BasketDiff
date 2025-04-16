@@ -6,7 +6,12 @@ from typing import Any
 import pytest
 from psycopg.pq import TransactionStatus
 
-from basketdiff.db.analytics import effective_unit_price_increase_percent, get_product_offers
+from basketdiff.db.analytics import (
+    effective_unit_price_increase_percent,
+    find_price_changes,
+    get_product_offers,
+    price_change_percent,
+)
 
 CHANGED_AT = datetime(2026, 1, 2, 8, 30, tzinfo=UTC)
 
@@ -78,6 +83,65 @@ def test_get_product_offers_missing_product_returns_none() -> None:
 def test_get_product_offers_rejects_unbounded_page() -> None:
     with pytest.raises(ValueError, match="limit must be between 1 and 500"):
         get_product_offers(_FakeConnection(True, []), "product-1", limit=501)
+
+
+def _price_change_rows() -> list[tuple[Any, ...]]:
+    return [
+        (
+            "store-a",
+            "sku-1",
+            "product-1",
+            "Milk 1L",
+            Decimal("2.00"),
+            Decimal("2.50"),
+            Decimal("1000"),
+            Decimal("1000"),
+            "ml",
+            CHANGED_AT,
+        ),
+        (
+            "store-a",
+            "sku-2",
+            "product-2",
+            "Eggs 12",
+            Decimal("4.00"),
+            Decimal("3.00"),
+            Decimal("12"),
+            Decimal("12"),
+            "count",
+            CHANGED_AT,
+        ),
+    ]
+
+
+def test_price_change_percent_is_signed() -> None:
+    assert price_change_percent(Decimal("2.00"), Decimal("2.50")) == Decimal("25")
+    assert price_change_percent(Decimal("4.00"), Decimal("3.00")) == Decimal("-25")
+    with pytest.raises(ValueError, match="positive"):
+        price_change_percent(Decimal("0"), Decimal("1"))
+
+
+def test_find_price_changes_reports_increases_and_drops() -> None:
+    events = find_price_changes(_FakeConnection(True, _price_change_rows()))
+
+    assert [event.sku for event in events] == ["sku-1", "sku-2"]
+    increase, decrease = events
+    assert increase.direction == "increase"
+    assert increase.price_change == Decimal("0.50")
+    assert increase.price_change_pct == Decimal("25")
+    assert decrease.direction == "decrease"
+    assert decrease.price_change == Decimal("-1.00")
+    assert decrease.price_change_pct == Decimal("-25")
+    assert decrease.unit == "count"
+
+
+def test_find_price_changes_rejects_invalid_filters() -> None:
+    with pytest.raises(ValueError, match="direction"):
+        find_price_changes(_FakeConnection(True, []), direction="sideways")
+    with pytest.raises(ValueError, match="days"):
+        find_price_changes(_FakeConnection(True, []), days=0)
+    with pytest.raises(ValueError, match="limit must be between 1 and 500"):
+        find_price_changes(_FakeConnection(True, []), limit=501)
 
 
 def test_shrinkflation_calculation_uses_exact_decimal_ratio() -> None:

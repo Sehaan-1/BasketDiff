@@ -1,13 +1,19 @@
 """SCD2 shrinkflation analysis and constraint-aware substitute ranking."""
 
 from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
 
 from psycopg import Connection
 from psycopg.pq import TransactionStatus
 
-from basketdiff.db.analytics_models import ProductOffer, ShrinkflationEvent, SubstituteCandidate
+from basketdiff.db.analytics_models import (
+    PriceChangeEvent,
+    ProductOffer,
+    ShrinkflationEvent,
+    SubstituteCandidate,
+)
 from basketdiff.errors import SourceOfferNotFoundError, SourceOfferNotOutOfStockError
 from basketdiff.schemas.models import NormalizedQuantity, Unit, price_per_100_base
 
@@ -90,6 +96,115 @@ def find_shrinkflation(
             )
         )
     return tuple(events)
+
+
+def price_change_percent(previous_price: Decimal, current_price: Decimal) -> Decimal:
+    """Return the signed percentage change from ``previous_price`` to ``current_price``."""
+    if previous_price <= 0:
+        raise ValueError("previous price must be positive for price-change math")
+    if current_price < 0:
+        raise ValueError("current price must be non-negative for price-change math")
+    return (current_price - previous_price) / previous_price * Decimal("100")
+
+
+def find_price_changes(
+    connection: Connection[tuple[Any, ...]],
+    *,
+    store: str | None = None,
+    direction: str | None = None,
+    days: int | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> tuple[PriceChangeEvent, ...]:
+    """Return recent same-SKU SCD2 transitions where the total price changed.
+
+    Both increases and drops are returned, most recent first. ``direction`` may be
+    ``"increase"`` or ``"decrease"`` to keep only one kind, and ``days`` limits results to
+    transitions that changed within that many days. Transitions from a zero previous price
+    are omitted because their percentage change is undefined.
+    """
+    _require_idle(connection)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+        raise ValueError("limit must be between 1 and 500")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("offset must be a non-negative integer")
+    if store is not None and (not isinstance(store, str) or not store.strip()):
+        raise ValueError("store must be a non-empty string when provided")
+    normalized_direction: str | None = None
+    if direction is not None:
+        if not isinstance(direction, str) or not direction.strip():
+            raise ValueError("direction must be 'increase' or 'decrease' when provided")
+        normalized_direction = direction.strip().lower()
+        if normalized_direction not in {"increase", "decrease"}:
+            raise ValueError("direction must be 'increase' or 'decrease' when provided")
+    cutoff: Any = None
+    if days is not None:
+        if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+            raise ValueError("days must be a positive integer when provided")
+        cutoff = datetime.now(UTC) - timedelta(days=days)
+    rows = connection.execute(
+        """
+        WITH ordered_versions AS (
+            SELECT offer.*,
+                   lag(price) OVER history AS previous_price,
+                   lag(base_qty) OVER history AS previous_quantity
+            FROM store_offers_scd2 AS offer
+            WHERE (%s::text IS NULL OR offer.store = %s)
+            WINDOW history AS (
+                PARTITION BY store, sku ORDER BY valid_from, offer_version_id
+            )
+        )
+        SELECT store, sku, product_id, title, previous_price, price,
+               previous_quantity, base_qty, base_unit, valid_from
+        FROM ordered_versions
+        WHERE previous_price IS NOT NULL
+          AND previous_price > 0
+          AND price <> previous_price
+          AND (%s::text IS NULL
+               OR (%s = 'increase' AND price > previous_price)
+               OR (%s = 'decrease' AND price < previous_price))
+          AND (%s::timestamptz IS NULL OR valid_from >= %s::timestamptz)
+        ORDER BY valid_from DESC, offer_version_id DESC, store, sku
+        LIMIT %s OFFSET %s
+        """,
+        (
+            store,
+            store,
+            normalized_direction,
+            normalized_direction,
+            normalized_direction,
+            cutoff,
+            cutoff,
+            limit,
+            offset,
+        ),
+    ).fetchall()
+    events: list[PriceChangeEvent] = []
+    for row in rows:
+        change = row[5] - row[4]
+        events.append(
+            PriceChangeEvent(
+                store=row[0],
+                sku=row[1],
+                product_id=row[2],
+                title=row[3],
+                previous_price=row[4],
+                current_price=row[5],
+                price_change=change,
+                price_change_pct=price_change_percent(row[4], row[5]),
+                direction="increase" if change > 0 else "decrease",
+                previous_quantity=row[6],
+                current_quantity=row[7],
+                unit=cast(Unit, row[8]) if row[8] is not None else None,
+                changed_at=row[9],
+            )
+        )
+    return tuple(events)
+
+
+# Descriptive aliases matching the read-query vocabulary used elsewhere.
+get_price_changes = find_price_changes
+list_price_changes = find_price_changes
 
 
 def get_product_offers(
