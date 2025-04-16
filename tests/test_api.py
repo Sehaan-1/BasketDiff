@@ -224,8 +224,27 @@ def _freshness_report() -> FreshnessReport:
                 last_clean_sync=CHANGED_AT,
                 age_seconds=120,
                 stale=False,
+                latest_run_id="11111111-1111-1111-1111-111111111111",
+                latest_run_status="COMPLETED",
+                latest_run_started_at=CHANGED_AT,
+                accepted_count=42,
+                rejected_count=3,
+                last_quarantine_reason=None,
+                last_quarantine_reasons=(),
+                schema_gap_count=2,
             ),
-            StoreFreshness(store="store-b", last_clean_sync=None, age_seconds=None, stale=True),
+            StoreFreshness(
+                store="store-b",
+                last_clean_sync=None,
+                age_seconds=None,
+                stale=True,
+                latest_run_status="QUARANTINED",
+                accepted_count=10,
+                rejected_count=1,
+                last_quarantine_reason="vanished_skus",
+                last_quarantine_reasons=("vanished_skus",),
+                schema_gap_count=0,
+            ),
         ),
     )
 
@@ -401,6 +420,15 @@ def test_freshness_returns_report_contract(client, monkeypatch) -> None:
     assert report["healthy"] is False
     assert report["sla_seconds"] == 86400
     assert [store["stale"] for store in report["stores"]] == [False, True]
+    store_a, store_b = report["stores"]
+    assert store_a["latest_run_status"] == "COMPLETED"
+    assert store_a["accepted_count"] == 42
+    assert store_a["rejected_count"] == 3
+    assert store_a["last_quarantine_reason"] is None
+    assert store_a["schema_gap_count"] == 2
+    assert store_b["latest_run_status"] == "QUARANTINED"
+    assert store_b["last_quarantine_reason"] == "vanished_skus"
+    assert store_b["last_quarantine_reasons"] == ["vanished_skus"]
 
 
 # --- Error-status contracts ----------------------------------------------------

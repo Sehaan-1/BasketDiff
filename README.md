@@ -183,7 +183,10 @@ Read endpoints are:
 dietary-tag deny-lists.
 - `GET /schema-gaps` — paginated unmapped-field observations.
 - `GET /health/freshness?sla_seconds=...` — per-store clean-snapshot timestamp, age, stale flag,
-and aggregate health. Stores without a clean sync are stale.
+and aggregate health, plus a per-store integration scorecard for the latest run (by run order):
+run id/status, accepted count (the run's staged offers from `quality_metrics.incoming_sku_count`,
+falling back to applied new+changed+unchanged), rejected count (that run's DLQ rows), last
+quarantine reason(s), and schema-gap count. Stores without a clean sync are stale.
 
 The Typer commands are `basketdiff sync --store <store> --csv <path>`,
 `basketdiff approve --run-id <uuid>`, `basketdiff replay-dlq --run-id <uuid>`, and

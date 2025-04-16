@@ -196,7 +196,7 @@ def replay_dlq(
 def freshness_check(
     sla_seconds: Annotated[int, typer.Option(min=1)] = DEFAULT_FRESHNESS_SLA_SECONDS,
 ) -> None:
-    """Report stores whose last clean snapshot exceeds the freshness SLA."""
+    """Report per-store freshness and the latest run's integration scorecard."""
     try:
         with connect_database() as connection:
             apply_migrations(connection)

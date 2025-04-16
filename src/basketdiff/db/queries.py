@@ -137,7 +137,18 @@ def get_freshness_report(
     sla_seconds: int = DEFAULT_FRESHNESS_SLA_SECONDS,
     checked_at: datetime | None = None,
 ) -> FreshnessReport:
-    """Flag stores with no recent clean completed snapshot."""
+    """Flag stores with no recent clean completed snapshot, with a per-store scorecard.
+
+    Each store also reports its latest run (by ``run_seq``): status,
+    accepted/rejected counts, the last quarantine reason(s), and the store's
+    schema-gap count. ``accepted_count`` is the latest run's staged/validated
+    offer count from ``quality_metrics.incoming_sku_count`` when present
+    (so a quarantined run reports what it staged, not zero applied offers),
+    falling back to new+changed+unchanged applied offers for runs recorded
+    before quality metrics existed. ``rejected_count`` counts that run's DLQ
+    rows. ``schema_gap_count`` counts distinct schema-gap observations for
+    the store, matching the ``total`` of the schema-gaps endpoint.
+    """
     _require_idle(connection)
     if isinstance(sla_seconds, bool) or not isinstance(sla_seconds, int) or sla_seconds < 1:
         raise ValueError("sla_seconds must be a positive integer")
@@ -156,15 +167,67 @@ def get_freshness_report(
               AND run_type = 'SNAPSHOT'
               AND cardinality(quarantine_reasons) = 0
             GROUP BY store
+        ), latest_runs AS (
+            SELECT DISTINCT ON (store)
+                   store, id, status, started_at,
+                   new_offer_count, changed_offer_count, unchanged_offer_count,
+                   quality_metrics
+            FROM sync_runs
+            ORDER BY store, run_seq DESC NULLS LAST, started_at DESC, id DESC
+        ), latest_dlq AS (
+            SELECT sync_run_id, count(*)::bigint AS rejected_count
+            FROM dlq_items
+            WHERE sync_run_id IS NOT NULL
+            GROUP BY sync_run_id
+        ), last_quarantine AS (
+            SELECT DISTINCT ON (store) store, quarantine_reasons
+            FROM sync_runs
+            WHERE cardinality(quarantine_reasons) > 0
+            ORDER BY store, run_seq DESC NULLS LAST, started_at DESC, id DESC
+        ), schema_gap_counts AS (
+            SELECT store, count(*)::bigint AS schema_gap_count
+            FROM schema_gaps
+            GROUP BY store
         )
-        SELECT stores.store, clean_syncs.last_clean_sync
+        SELECT stores.store,
+               clean_syncs.last_clean_sync,
+               latest_runs.id::text,
+               latest_runs.status,
+               latest_runs.started_at,
+               COALESCE(
+                   CASE WHEN latest_runs.quality_metrics->>'incoming_sku_count' ~ '^[0-9]+$'
+                        THEN (latest_runs.quality_metrics->>'incoming_sku_count')::bigint
+                   END,
+                   (latest_runs.new_offer_count
+                    + latest_runs.changed_offer_count
+                    + latest_runs.unchanged_offer_count)::bigint,
+                   0
+               ) AS accepted_count,
+               COALESCE(latest_dlq.rejected_count, 0) AS rejected_count,
+               COALESCE(last_quarantine.quarantine_reasons, ARRAY[]::text[])
+                   AS last_quarantine_reasons,
+               COALESCE(schema_gap_counts.schema_gap_count, 0) AS schema_gap_count
         FROM stores
         LEFT JOIN clean_syncs USING (store)
+        LEFT JOIN latest_runs USING (store)
+        LEFT JOIN latest_dlq ON latest_dlq.sync_run_id = latest_runs.id
+        LEFT JOIN last_quarantine USING (store)
+        LEFT JOIN schema_gap_counts USING (store)
         ORDER BY stores.store
         """
     ).fetchall()
     statuses: list[StoreFreshness] = []
-    for store, last_clean_sync in rows:
+    for (
+        store,
+        last_clean_sync,
+        latest_run_id,
+        latest_run_status,
+        latest_run_started_at,
+        accepted_count,
+        rejected_count,
+        quarantine_reasons,
+        schema_gap_count,
+    ) in rows:
         if last_clean_sync is None:
             age_seconds = None
             stale = True
@@ -172,12 +235,21 @@ def get_freshness_report(
             age = max(0.0, (as_of - last_clean_sync).total_seconds())
             age_seconds = int(age)
             stale = age > sla_seconds
+        reasons = tuple(str(reason) for reason in (quarantine_reasons or ()))
         statuses.append(
             StoreFreshness(
                 store=store,
                 last_clean_sync=last_clean_sync,
                 age_seconds=age_seconds,
                 stale=stale,
+                latest_run_id=latest_run_id,
+                latest_run_status=latest_run_status,
+                latest_run_started_at=latest_run_started_at,
+                accepted_count=int(accepted_count or 0),
+                rejected_count=int(rejected_count or 0),
+                last_quarantine_reason=reasons[0] if reasons else None,
+                last_quarantine_reasons=reasons,
+                schema_gap_count=int(schema_gap_count or 0),
             )
         )
     store_statuses = tuple(statuses)

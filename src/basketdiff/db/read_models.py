@@ -52,6 +52,24 @@ class StoreFreshness(BasketDiffModel):
     last_clean_sync: datetime | None
     age_seconds: NonNegativeInt | None
     stale: bool
+    # Per-store integration scorecard for the latest sync run (by run order).
+    # Fields default so older constructions/consumers stay valid; the
+    # freshness query always populates them from sync_runs/dlq_items/schema_gaps.
+    latest_run_id: str | None = None
+    latest_run_status: str | None = None
+    latest_run_started_at: datetime | None = None
+    # Offers the latest run accepted (validated/staged or applied); see
+    # get_freshness_report for the exact derivation.
+    accepted_count: NonNegativeInt = 0
+    # Rows the latest run rejected to the DLQ.
+    rejected_count: NonNegativeInt = 0
+    # Primary (first) reason code of the most recent run with quarantine
+    # reasons; the full ordered codes are kept in last_quarantine_reasons.
+    last_quarantine_reason: str | None = None
+    last_quarantine_reasons: tuple[str, ...] = ()
+    # Distinct schema-gap observations (store, field_path, inferred_type)
+    # recorded for this store.
+    schema_gap_count: NonNegativeInt = 0
 
 
 class FreshnessReport(BasketDiffModel):
