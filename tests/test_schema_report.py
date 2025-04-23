@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime
 
 import pytest
@@ -9,6 +10,8 @@ from basketdiff.db.read_models import (
     SchemaChangeField,
 )
 from basketdiff.schema_report import render_schema_change_report_markdown
+
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 AT = datetime(2026, 2, 1, 9, 0, tzinfo=UTC)
 
@@ -90,4 +93,5 @@ def test_schema_report_help_is_available(capsys: pytest.CaptureFixture[str]) -> 
     with pytest.raises(SystemExit) as error:
         main(["schema-report", "--help"])
     assert error.value.code == 0
-    assert "--since" in capsys.readouterr().out
+    help_text = _ANSI_ESCAPE.sub("", capsys.readouterr().out)
+    assert "--since" in help_text
