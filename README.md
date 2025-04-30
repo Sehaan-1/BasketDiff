@@ -5,6 +5,23 @@ catalog contracts, quantity normalization, transactional PostgreSQL offer histor
 adapters, hybrid entity resolution, bad-feed protection, offer analytics, operational APIs, and
 an on-call CLI.
 
+## Walkthrough
+
+A short end-to-end tour of the catalog pipeline — feed validation, normalization,
+entity resolution, snapshot safety, and the operator/API surface
+(103 seconds, 3.9 MB):
+
+<video controls preload="metadata" width="720" poster="docs/assets/basketdiff-walkthrough-poster.jpg">
+  <source src="docs/assets/basketdiff-walkthrough.mp4" type="video/mp4">
+  <a href="docs/assets/basketdiff-walkthrough.mp4">Watch the BasketDiff walkthrough (MP4)</a>
+</video>
+
+[![BasketDiff walkthrough](docs/assets/basketdiff-walkthrough-poster.jpg)](docs/assets/basketdiff-walkthrough.mp4)
+
+If the player above does not load in your renderer, open the
+[walkthrough video](docs/assets/basketdiff-walkthrough.mp4) directly
+(H.264/AAC MP4, faststart).
+
 ## Architecture
 
 ```mermaid
