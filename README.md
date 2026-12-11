@@ -258,13 +258,3 @@ PostgreSQL deployment:
   `PYTHONPATH=src python scripts/evaluate_resolution_fixture.py`.
 - **Test suite:** **142 passed** against PostgreSQL 16 in the local validation run. CI also runs the
   PostgreSQL integration tests against PostgreSQL 16.
-
-## Design notes and rationale
-
-See [`docs/what and why/01-foundation.md`](docs/what%20and%20why/01-foundation.md),
-[`docs/what and why/02-scd2-and-schema-gap-storage.md`](docs/what%20and%20why/02-scd2-and-schema-gap-storage.md),
-[`docs/what and why/03-partner-adapters-and-dlq-isolation.md`](docs/what%20and%20why/03-partner-adapters-and-dlq-isolation.md),
-[`docs/what and why/04-hybrid-resolution-and-overrides.md`](docs/what%20and%20why/04-hybrid-resolution-and-overrides.md),
-[`docs/what and why/05-bad-feed-circuit-breaker-shrinkflation-substitutes.md`](docs/what%20and%20why/05-bad-feed-circuit-breaker-shrinkflation-substitutes.md),
-and [`docs/what and why/06-api-cli-and-fault-injection.md`](docs/what%20and%20why/06-api-cli-and-fault-injection.md)
-for contracts, decisions, and operational boundaries.
